@@ -1,0 +1,2200 @@
+#!/usr/bin/env python3
+"""WhisperJAV Main Entry Point - V3 Enhanced with all improvements."""
+
+# ===========================================================================
+# UTF-8 MODE — for direct execution (python -m whisperjav.main) on Chinese
+# Windows. Relaunches in UTF-8 mode so open() defaults to UTF-8. See #190.
+# ===========================================================================
+import os as _os, sys as _sys  # noqa: E401 — early minimal imports
+if (
+    _os.name == 'nt'
+    and not getattr(_sys.flags, 'utf8_mode', False)
+    and __name__ == '__main__'
+):
+    from whisperjav.utils.console import relaunch_for_utf8
+    relaunch_for_utf8('whisperjav.main')
+
+# ===========================================================================
+# EARLY WARNING SUPPRESSION - Must be before any library imports
+# ===========================================================================
+# Suppress noisy library warnings that don't affect functionality
+import os
+import warnings
+
+# TensorFlow/oneDNN warnings - suppress before TF is loaded as side effect
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
+# Suppress specific Python warnings from dependencies
+warnings.filterwarnings("ignore", message=".*pkg_resources is deprecated.*")
+warnings.filterwarnings("ignore", message=".*pkg_resources.*")
+warnings.filterwarnings("ignore", category=DeprecationWarning, module="pkg_resources")
+warnings.filterwarnings("ignore", message=".*torch_dtype.*is deprecated.*")
+warnings.filterwarnings("ignore", message=".*chunk_length_s.*is very experimental.*")
+warnings.filterwarnings("ignore", message=".*sparse_softmax_cross_entropy.*deprecated.*")
+# requests warns about urllib3/chardet versions — cosmetic, not a real problem
+warnings.filterwarnings("ignore", message=r".*urllib3.*or chardet.*doesn't match a supported version")
+# ===========================================================================
+
+import argparse
+import sys
+from pathlib import Path
+import json
+import tempfile
+from typing import Dict, List, Any
+import io
+import shutil
+import subprocess
+
+# Fix stdout before any imports that might use logging
+def fix_stdout():
+    """Ensure stdout is available, create a wrapper if needed."""
+    if sys.stdout is None or (hasattr(sys.stdout, 'closed') and sys.stdout.closed):
+        sys.stdout = io.TextIOWrapper(
+            io.BufferedWriter(io.FileIO(1, 'w')), 
+            encoding='utf-8', 
+            errors='replace',
+            line_buffering=True
+        )
+    if sys.stderr is None or (hasattr(sys.stderr, 'closed') and sys.stderr.closed):
+        sys.stderr = io.TextIOWrapper(
+            io.BufferedWriter(io.FileIO(2, 'w')), 
+            encoding='utf-8', 
+            errors='replace',
+            line_buffering=True
+        )
+
+# Fix stdout before any other imports
+fix_stdout()
+
+from whisperjav.utils.logger import setup_logger, logger
+from whisperjav.utils.device_detector import get_best_device
+from whisperjav.modules.media_discovery import MediaDiscovery
+from whisperjav.pipelines.faster_pipeline import FasterPipeline
+from whisperjav.pipelines.fast_pipeline import FastPipeline
+from whisperjav.pipelines.fidelity_pipeline import FidelityPipeline
+from whisperjav.pipelines.balanced_pipeline import BalancedPipeline
+from whisperjav.pipelines.kotoba_faster_whisper_pipeline import KotobaFasterWhisperPipeline
+from whisperjav.config.legacy import resolve_legacy_pipeline, resolve_ensemble_config
+from whisperjav.__version__ import __version__, __version_display__
+
+
+from whisperjav.utils.preflight_check import enforce_gpu_requirement, run_preflight_checks
+from whisperjav.utils.progress_aggregator import VerbosityLevel, create_progress_handler
+from whisperjav.utils.async_processor import AsyncPipelineManager, ProcessingStatus
+from whisperjav.utils.parameter_tracer import create_tracer
+from whisperjav.config.manager import ConfigManager, quick_update_ui_preference
+
+# Translation service - direct function call instead of subprocess
+from whisperjav.translate import translate_with_config, TranslationError, ConfigurationError
+
+# SRT → VTT conversion
+from whisperjav.modules.srt_postprocessing import convert_srt_to_vtt
+
+
+# Language code mapping for Whisper
+LANGUAGE_CODE_MAP = {
+    'japanese': 'ja',
+    'korean': 'ko',
+    'chinese': 'zh',
+    'english': 'en'
+}
+
+
+def build_translation_context(args) -> str:
+    """Build extra_context string for translation from CLI arguments."""
+    context_parts = []
+
+    if getattr(args, 'translate_title', None):
+        context_parts.append(f"Movie title: {args.translate_title}")
+
+    if getattr(args, 'translate_actress', None):
+        context_parts.append(f"Actress: {args.translate_actress}")
+
+    if getattr(args, 'translate_plot', None):
+        context_parts.append(f"Plot: {args.translate_plot}")
+
+    return '\n'.join(context_parts) if context_parts else None
+
+
+# --- UNCONDITIONAL CUDA CHECK ---
+# This code runs the moment the module is loaded,
+# ensuring the check is never bypassed.
+# Bypass for help/version/check and accept-cpu-mode
+args = sys.argv[1:]
+bypass_flags = ['--check', '--help', '-h', '--version', '-v']
+accept_cpu = '--accept-cpu-mode' in args
+if not any(flag in args for flag in bypass_flags):
+    enforce_gpu_requirement(accept_cpu_mode=accept_cpu)
+# --- END OF CHECK ---
+
+
+def safe_print(message: str):
+    """Safely print a message, handling closed stdout."""
+    try:
+        print(message)
+    except (ValueError, AttributeError, OSError):
+        try:
+            sys.stderr.write(message + '\n')
+        except:
+            pass
+
+
+def print_banner():
+    """Print application banner."""
+    banner = f"""
+╔═══════════════════════════════════════════════════╗
+║{f'          WhisperJAV v{__version_display__}':<51}║
+║   Japanese Adult Video Subtitle Generator         ║
+║                                                   ║
+║                                                   ║
+╚═══════════════════════════════════════════════════╝
+"""
+    safe_print(banner)
+
+
+def parse_arguments():
+    """Parse command line arguments with all enhancements."""
+    parser = argparse.ArgumentParser(
+        description="WhisperJAV - Generate accurate subtitles for Japanese adult videos",
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+
+    # Core arguments
+    parser.add_argument("input", nargs="*", help="Input media file(s), directory, or wildcard pattern.")
+    # Note: kotoba-faster-whisper temporarily hidden from user selection (implementation preserved)
+    parser.add_argument("--mode", choices=["fidelity", "balanced", "fast", "faster", "transformers", "qwen"], default="balanced",
+                       help="Processing mode (default: balanced)")
+    parser.add_argument("--model", default=None,
+                       help="Override the default Whisper model (e.g., large-v2, turbo, large). Overrides config default.")
+    parser.add_argument("--language", choices=["japanese", "korean", "chinese", "english"],
+                       default="japanese",
+                       help="Source audio language for transcription (default: japanese)")
+    parser.add_argument("--config", default=None, help="Path to a JSON configuration file")
+    parser.add_argument("--subs-language", choices=["native", "direct-to-english"],
+                       default="native", help="Subtitle output format: 'native' (transcribe in source language) or 'direct-to-english' (translate to English via Whisper)")
+
+    # Ensemble mode arguments (for direct component specification)
+    ensemble_group = parser.add_argument_group("Ensemble Mode Options")
+    ensemble_group.add_argument("--asr", default=None,
+                               help="ASR component name (e.g., faster_whisper, stable_ts, openai_whisper)")
+    ensemble_group.add_argument("--vad", default=None,
+                               help="VAD component name (e.g., silero, none)")
+    ensemble_group.add_argument("--features", default=None,
+                               help="Comma-separated feature names (e.g., auditok_scene_detection)")
+    ensemble_group.add_argument("--task", choices=["transcribe", "translate"], default=None,
+                               help="Task type (overrides --subs-language if provided)")
+    ensemble_group.add_argument("--overrides", default=None,
+                               help="JSON string of parameter overrides")
+
+    # Two-pass ensemble mode arguments
+    twopass_group = parser.add_argument_group("Two-Pass Ensemble Options")
+    twopass_group.add_argument("--ensemble", action="store_true",
+                               help="Enable two-pass ensemble mode")
+    # Note: kotoba-faster-whisper temporarily hidden from user selection (implementation preserved)
+    twopass_group.add_argument("--pass1-pipeline", default="balanced",
+                               choices=["balanced", "fast", "faster", "fidelity", "transformers", "qwen"],
+                               help="Pipeline for pass 1 (default: balanced)")
+    twopass_group.add_argument("--pass1-sensitivity", default="balanced",
+                               choices=["conservative", "balanced", "aggressive"],
+                               help="Sensitivity for pass 1 (default: balanced)")
+    twopass_group.add_argument("--pass1-overrides", default=None,
+                               help="JSON string of parameter overrides for pass 1 (deprecated)")
+    twopass_group.add_argument("--pass1-params", default=None,
+                               help="JSON string of full parameters for pass 1 (custom mode)")
+    twopass_group.add_argument("--pass1-hf-params", default=None,
+                               help="JSON string of HuggingFace Transformers parameters for pass 1 (when pipeline=transformers)")
+    twopass_group.add_argument("--pass1-qwen-params", default=None,
+                               help="JSON string of Qwen3-ASR parameters for pass 1 (when pipeline=qwen)")
+    twopass_group.add_argument("--pass1-scene-detector", default=None,
+                               choices=["auditok", "silero", "semantic", "none"],
+                               help="Scene detection method for pass 1 (default: auditok)")
+    twopass_group.add_argument("--pass1-speech-segmenter", default=None,
+                               help="Speech segmenter backend for pass 1 (e.g., silero, ten, nemo, whisper-vad, none)")
+    twopass_group.add_argument("--pass1-speech-enhancer", default=None,
+                               help="Speech enhancer for pass 1 (e.g., none)")
+    twopass_group.add_argument("--pass1-enhance-for-vad", action="store_true", default=False,
+                               help="Dual-track mode for pass 1: enhanced audio for VAD, original for ASR")
+    twopass_group.add_argument("--pass1-model", default=None,
+                               help="Model name for pass 1 (e.g., large-v2, kotoba-whisper-v2.0)")
+    twopass_group.add_argument("--pass1-vad-threshold", type=float, default=None,
+                               help="VAD threshold for pass 1 (0.0-1.0)")
+    twopass_group.add_argument("--pass1-speech-pad-ms", type=int, default=None,
+                               help="Speech padding in ms for pass 1")
+    # Note: kotoba-faster-whisper temporarily hidden from user selection (implementation preserved)
+    twopass_group.add_argument("--pass2-pipeline", default=None,
+                               choices=["balanced", "fast", "faster", "fidelity", "transformers", "qwen"],
+                               help="Pipeline for pass 2 (enables pass 2)")
+    twopass_group.add_argument("--pass2-sensitivity", default="balanced",
+                               choices=["conservative", "balanced", "aggressive"],
+                               help="Sensitivity for pass 2 (default: balanced)")
+    twopass_group.add_argument("--pass2-overrides", default=None,
+                               help="JSON string of parameter overrides for pass 2 (deprecated)")
+    twopass_group.add_argument("--pass2-params", default=None,
+                               help="JSON string of full parameters for pass 2 (custom mode)")
+    twopass_group.add_argument("--pass2-hf-params", default=None,
+                               help="JSON string of HuggingFace Transformers parameters for pass 2 (when pipeline=transformers)")
+    twopass_group.add_argument("--pass2-qwen-params", default=None,
+                               help="JSON string of Qwen3-ASR parameters for pass 2 (when pipeline=qwen)")
+    twopass_group.add_argument("--pass2-scene-detector", default=None,
+                               choices=["auditok", "silero", "semantic", "none"],
+                               help="Scene detection method for pass 2 (default: none)")
+    twopass_group.add_argument("--pass2-speech-segmenter", default=None,
+                               help="Speech segmenter backend for pass 2 (e.g., silero, ten, nemo, whisper-vad, none)")
+    twopass_group.add_argument("--pass2-speech-enhancer", default=None,
+                               help="Speech enhancer for pass 2 (e.g., none)")
+    twopass_group.add_argument("--pass2-enhance-for-vad", action="store_true", default=False,
+                               help="Dual-track mode for pass 2: enhanced audio for VAD, original for ASR")
+    twopass_group.add_argument("--pass2-model", default=None,
+                               help="Model name for pass 2 (e.g., large-v2, kotoba-whisper-v2.0)")
+    twopass_group.add_argument("--pass2-vad-threshold", type=float, default=None,
+                               help="VAD threshold for pass 2 (0.0-1.0)")
+    twopass_group.add_argument("--pass2-speech-pad-ms", type=int, default=None,
+                               help="Speech padding in ms for pass 2")
+    twopass_group.add_argument("--merge-strategy", default="pass1_primary",
+                               choices=["pass1_primary", "pass2_primary", "smart_merge", "full_merge", "pass1_overlap", "pass2_overlap", "longest"],
+                               help="Merge strategy for two-pass results (default: pass1_primary)")
+    twopass_group.add_argument("--ensemble-serial", action="store_true",
+                               help="Complete each file (Pass1+Pass2+Merge) before starting the next. "
+                                    "Slower (reloads models per file) but delivers results incrementally.")
+
+    # Environment check
+    parser.add_argument("--check", action="store_true", help="Run environment checks and exit")
+    parser.add_argument("--check-verbose", action="store_true", help="Run verbose environment checks")
+    parser.add_argument("--accept-cpu-mode", action="store_true",
+                       help="Accept CPU-only mode without GPU warning (skip GPU performance check)")
+
+    # Hardware configuration (device and compute type override)
+    hardware_group = parser.add_argument_group("Hardware Configuration")
+    hardware_group.add_argument("--device", type=str, default=None,
+                               choices=["auto", "cuda", "cpu"],
+                               help="Device to use for ASR processing (default: auto-detect). "
+                                    "Note: MPS (Apple Silicon) is auto-detected but CTranslate2 backends "
+                                    "will fall back to CPU with Accelerate optimization.")
+    hardware_group.add_argument("--compute-type", type=str, default=None,
+                               choices=["auto", "float16", "float32", "int8", "int8_float16", "int8_float32"],
+                               help="Compute type for ASR processing (default: auto). "
+                                    "CTranslate2 backends (faster_whisper, kotoba) use 'auto' to optimize "
+                                    "based on GPU capability. PyTorch backends use float16 (GPU) or float32 (CPU).")
+
+    # Path and logging
+    path_group = parser.add_argument_group("Path and Logging Options")
+    path_group.add_argument("--output-dir", default="source",
+                           help='Output directory. "source" (default) saves SRT next to each input video. '
+                                'Specify a path to use a fixed output directory.')
+    path_group.add_argument("--output-format", choices=["srt", "vtt", "both"], default="srt",
+                           help='Output subtitle format: srt (default), vtt (WebVTT), or both')
+    path_group.add_argument("--temp-dir", default=None, help="Temporary directory")
+    path_group.add_argument("--keep-temp", action="store_true", help="Keep temporary files")
+    path_group.add_argument("--skip-existing", action="store_true",
+                           help="Skip files that already have subtitle output (useful for resuming batch processing)")
+    path_group.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], 
+                           default="INFO", help="Logging level")
+    path_group.add_argument("--log-file", help="Log file path")
+    path_group.add_argument("--stats-file", help="Save processing statistics to JSON")
+    path_group.add_argument("--dump-params", metavar="FILE",
+                           help="Dump resolved parameters to JSON file and exit (no processing)")
+    path_group.add_argument("--trace-params", metavar="FILE",
+                           help="Stream parameter snapshots to JSON Lines file during execution (real-time observability)")
+
+    # Progress control
+    progress_group = parser.add_argument_group("Progress Display Options")
+    progress_group.add_argument("--no-progress", action="store_true",
+                               help="Disable progress bars")
+    progress_group.add_argument("--verbosity",
+                               choices=["quiet", "summary", "normal", "verbose"],
+                               default=None,
+                               help="Console output verbosity (overrides config)")
+    progress_group.add_argument("--debug", action="store_true",
+                               help="Enable debug logging and preserve metadata JSON files in temp directory")
+    progress_group.add_argument("--crash-trace", action="store_true",
+                               help="Enable crash tracing (writes to crash_traces/ for debugging ctranslate2 crashes)")
+
+    # Enhancement features
+    enhancement_group = parser.add_argument_group("Optional Enhancement Features")
+    enhancement_group.add_argument("--adaptive-classification", action="store_true")
+    enhancement_group.add_argument("--adaptive-audio-enhancement", action="store_true")
+    enhancement_group.add_argument("--smart-postprocessing", action="store_true")
+    
+    # Transcription tuning
+    tuning_group = parser.add_argument_group("Transcription Tuning")
+    tuning_group.add_argument("--sensitivity",
+                             choices=["conservative", "balanced", "aggressive"],
+                             default="aggressive", help="Transcription sensitivity")
+    tuning_group.add_argument("--scene-detection-method",
+                             type=str,
+                             choices=["auditok", "silero", "semantic"],
+                             default=None,  # None = use config default
+                             metavar="METHOD",
+                             help=(
+                                 "Scene detection method: "
+                                 "auditok (energy-based, default), "
+                                 "silero (VAD-based), or "
+                                 "semantic (texture-based clustering)"
+                             ))
+    tuning_group.add_argument("--no-vad", action="store_true",
+                             help="Disable VAD speech segmentation (balanced/fidelity: skip Silero VAD; kotoba: disable faster-whisper VAD)")
+    tuning_group.add_argument("--speech-segmenter",
+                             type=str,
+                             choices=[
+                                 "silero", "silero-v4.0", "silero-v3.1", "silero-v6.2",
+                                 "nemo", "nemo-lite",
+                                 "whisper-vad", "whisper-vad-tiny", "whisper-vad-base", "whisper-vad-medium",
+                                 "ten", "none"
+                             ],
+                             default=None,  # None = use silero (default)
+                             metavar="BACKEND",
+                             help=(
+                                 "Speech segmentation backend: "
+                                 "silero/silero-v4.0 (default), silero-v3.1, "
+                                 "silero-v6.2 (pip pkg, max_speech_duration_s + hysteresis), "
+                                 "nemo/nemo-lite (fast frame VAD ~0.5GB), "
+                                 "whisper-vad (neural VAD using Whisper small model ~500MB), "
+                                 "whisper-vad-tiny/base/medium (other model sizes), "
+                                 "ten (TEN Framework), none (disable segmentation)"
+                             ))
+    tuning_group.add_argument("--initial-prompt",
+                             type=str, default=None,
+                             help="Initial prompt text for Whisper decoder context (e.g., Japanese domain vocabulary)")
+    tuning_group.add_argument("--vad-threshold",
+                             type=float, default=None,
+                             metavar="FLOAT",
+                             help="VAD speech detection threshold (0.0-1.0, overrides sensitivity preset)")
+    tuning_group.add_argument("--speech-pad-ms",
+                             type=int, default=None,
+                             metavar="INT",
+                             help="Padding around detected speech in milliseconds (default: backend-specific)")
+    tuning_group.add_argument("--condition-on-previous-text",
+                             type=str, default=None,
+                             choices=["true", "false"],
+                             metavar="BOOL",
+                             help="Enable/disable conditioning on previous text (default: mode-dependent)")
+
+    # Async processing
+    async_group = parser.add_argument_group("Processing Options")
+    async_group.add_argument("--async-processing", action="store_true",
+                            help="Use async processing (better for GUIs)")
+    async_group.add_argument("--max-workers", type=int, default=1,
+                            help="Max concurrent workers (default: 1)")
+    
+    # Subtitle signature options
+    signature_group = parser.add_argument_group("Subtitle Attribution")
+    signature_group.add_argument("--credit", type=str,
+                                help="Producer credit text to add at beginning of subtitles")
+    signature_group.add_argument("--no-signature", action="store_true",
+                                help="Disable WhisperJAV technical signature at end")
+
+    # Translation options (optional group)
+    translation_group = parser.add_argument_group("Translation Options")
+    translation_group.add_argument(
+        "--translate",
+        action="store_true",
+        help="Translate subtitles after generation"
+    )
+    translation_group.add_argument(
+        "--translate-provider",
+        choices=["deepseek", "openrouter", "gemini", "claude", "gpt", "glm", "groq", "ollama", "local", "custom"],
+        default="deepseek",
+        help="Translation AI provider (default: deepseek). Use 'ollama' for Ollama local LLM. Use 'local' for built-in llama-cpp server. Use 'custom' with --translate-endpoint for any OpenAI-compatible API."
+    )
+    translation_group.add_argument(
+        "--translate-target",
+        choices=["english", "indonesian", "spanish", "chinese"],
+        default="english",
+        help="Target language for translation (default: english)"
+    )
+    translation_group.add_argument(
+        "--translate-tone",
+        choices=["standard", "pornify"],
+        default="standard",
+        help="Translation style (default: standard)"
+    )
+    translation_group.add_argument(
+        "--translate-api-key",
+        help="Translation API key (overrides environment variable)"
+    )
+    translation_group.add_argument(
+        "--translate-model",
+        help="Translation model override. For local provider: llama-8b (default, 6GB VRAM), gemma-9b (best, 8GB VRAM), llama-3b (basic, 3GB VRAM), or 'auto'"
+    )
+    translation_group.add_argument(
+        "--translate-gpu-layers",
+        type=int,
+        default=-1,
+        help="GPU layers for local LLM (-1=all to GPU, 0=CPU only). Only used with --translate-provider local"
+    )
+    translation_group.add_argument(
+        "--stream",
+        action="store_true",
+        help="Enable streaming for cloud translation providers. Local LLM always streams regardless of this flag."
+    )
+    translation_group.add_argument(
+        "--translate-quiet",
+        action="store_true",
+        help="Hide translation progress messages (default: show progress)"
+    )
+    translation_group.add_argument(
+        "--translate-title",
+        help="Movie title for translation context"
+    )
+    translation_group.add_argument(
+        "--translate-actress",
+        help="Actress name for translation context"
+    )
+    translation_group.add_argument(
+        "--translate-plot",
+        help="Plot summary for translation context"
+    )
+    translation_group.add_argument(
+        "--translate-endpoint",
+        help="Custom API endpoint URL for translation (for OpenAI-compatible APIs)"
+    )
+
+    # HuggingFace Transformers mode arguments
+    hf_group = parser.add_argument_group("HuggingFace Transformers Mode Options (--mode transformers)")
+    hf_group.add_argument("--hf-model-id", type=str,
+                         default="kotoba-tech/kotoba-whisper-bilingual-v1.0",
+                         help="HuggingFace model ID (default: kotoba-tech/kotoba-whisper-bilingual-v1.0)")
+    hf_group.add_argument("--hf-chunk-length", type=int, default=15,
+                         help="Chunk length in seconds (default: 15)")
+    hf_group.add_argument("--hf-stride", type=float, default=None,
+                         help="Stride/overlap between chunks in seconds (default: chunk_length/6)")
+    hf_group.add_argument("--hf-batch-size", type=int, default=16,
+                         help="Batch size for parallel chunk processing (default: 16)")
+    hf_group.add_argument("--hf-scene", type=str, default="none",
+                         choices=["none", "auditok", "silero"],
+                         help="Scene detection method (default: none)")
+    hf_group.add_argument("--hf-beam-size", type=int, default=None,
+                         help="Beam size for beam search (default: model's own default)")
+    hf_group.add_argument("--hf-temperature", type=float, default=None,
+                         help="Sampling temperature (default: model's own default)")
+    hf_group.add_argument("--hf-attn", type=str, default="sdpa",
+                         choices=["sdpa", "flash_attention_2", "eager"],
+                         help="Attention implementation (default: sdpa)")
+    hf_group.add_argument("--hf-timestamps", type=str, default="segment",
+                         choices=["segment", "word"],
+                         help="Timestamp granularity (default: segment)")
+    hf_group.add_argument("--hf-language", type=str, default="ja",
+                         help="Language code for transcription (default: ja)")
+    hf_group.add_argument("--hf-device", type=str, default="auto",
+                         choices=["auto", "cuda", "cpu"],
+                         help="Device to use (default: auto)")
+    hf_group.add_argument("--hf-dtype", type=str, default="auto",
+                         choices=["auto", "float16", "bfloat16", "float32"],
+                         help="Data type (default: auto)")
+
+    # ── Qwen3-ASR: Model ────────────────────────────────────────────────
+    qwen_model_group = parser.add_argument_group("Qwen3-ASR: Model")
+    qwen_model_group.add_argument("--qwen-generator", type=str, default="qwen3",
+                           choices=["qwen3", "anime-whisper"],
+                           help="Text generator backend (default: qwen3). "
+                                "anime-whisper uses litagin/anime-whisper for anime/VN dialogue")
+    qwen_model_group.add_argument("--qwen-model-id", type=str,
+                           default="Qwen/Qwen3-ASR-1.7B",
+                           help="Qwen3-ASR model ID (default: Qwen/Qwen3-ASR-1.7B)")
+    qwen_model_group.add_argument("--qwen-device", type=str, default="auto",
+                           choices=["auto", "cuda", "cpu"],
+                           help="Device to use (default: auto)")
+    qwen_model_group.add_argument("--qwen-dtype", type=str, default="auto",
+                           choices=["auto", "float16", "bfloat16", "float32"],
+                           help="Data type (default: auto)")
+    qwen_model_group.add_argument("--qwen-attn", type=str, default="auto",
+                           choices=["auto", "sdpa", "flash_attention_2", "eager"],
+                           help="Attention implementation (default: auto)")
+    qwen_model_group.add_argument("--qwen-language", type=str, default="Japanese",
+                           help="Language for ASR (default: Japanese). Use 'auto' for auto-detect")
+    qwen_model_group.add_argument("--qwen-context", type=str, default="",
+                           help="Context string for transcription accuracy (e.g., speaker names, terminology)")
+    qwen_model_group.add_argument("--qwen-context-file", type=str, default=None,
+                           help="Path to text file with glossary/context terms for contextual biasing")
+
+    # ── Qwen3-ASR: Audio ─────────────────────────────────────────────────
+    qwen_audio_group = parser.add_argument_group("Qwen3-ASR: Audio")
+    qwen_audio_group.add_argument("--qwen-scene", type=str, default="semantic",
+                           choices=["none", "auditok", "silero", "semantic"],
+                           help="Scene detection method (default: semantic)")
+    qwen_audio_group.add_argument("--qwen-safe-chunking", dest="qwen_safe_chunking",
+                           action="store_true", default=True,
+                           help="Enforce scene boundaries for ForcedAligner 180s limit (default: enabled)")
+    qwen_audio_group.add_argument("--no-qwen-safe-chunking", dest="qwen_safe_chunking",
+                           action="store_false",
+                           help="Disable safe chunking, allow longer scenes")
+    qwen_audio_group.add_argument("--qwen-scene-min-duration", type=float, default=None,
+                           help="Minimum scene duration in seconds (default: 12)")
+    qwen_audio_group.add_argument("--qwen-scene-max-duration", type=float, default=None,
+                           help="Maximum scene duration in seconds (default: 48)")
+    qwen_audio_group.add_argument("--qwen-enhancer", type=str, default="none",
+                           choices=["none", "clearvoice", "bs-roformer", "zipenhancer", "ffmpeg-dsp"],
+                           help="Speech enhancement backend (default: none)")
+    qwen_audio_group.add_argument("--qwen-enhancer-model", type=str, default=None,
+                           help="Speech enhancer model variant (e.g., 'MossFormer2_SE_48K' for clearvoice)")
+    qwen_audio_group.add_argument("--enhance-for-vad", action="store_true", default=False,
+                           help="Dual-track mode: use enhanced audio for VAD/framing but original audio "
+                                "for ASR transcription (Qwen/Decoupled pipelines only)")
+    qwen_audio_group.add_argument("--qwen-segmenter", type=str, default="silero-v6.2",
+                           choices=["none", "silero", "silero-v4.0", "silero-v3.1", "silero-v6.2",
+                                    "nemo", "nemo-lite", "whisper-vad", "ten"],
+                           help="Speech segmentation backend for VAD-based chunking: "
+                                "silero-v6.2 (default, force-splits long chunks), "
+                                "ten, silero/silero-v4.0/v3.1, nemo/nemo-lite, whisper-vad, none")
+    qwen_audio_group.add_argument("--qwen-max-group-duration", type=float, default=None,
+                           help="Max duration (seconds) for VAD segment grouping (pipeline default: 6.0)")
+    qwen_audio_group.add_argument("--qwen-chunk-threshold", type=float, default=None,
+                           help="Silence gap threshold (seconds) for VAD frame grouping (pipeline default: 1.0)")
+    qwen_audio_group.add_argument("--qwen-input-mode", type=str, default="assembly",
+                           choices=["assembly", "context_aware", "vad_slicing"],
+                           help="Audio input strategy: 'assembly' (default). "
+                                "'context_aware' and 'vad_slicing' are deprecated aliases.")
+    qwen_audio_group.add_argument("--qwen-framer", type=str, default="vad-grouped",
+                           choices=["full-scene", "vad-grouped", "srt-source", "manual"],
+                           help="Temporal framing strategy: 'vad-grouped' (default), "
+                                "'full-scene', 'srt-source', 'manual'")
+    qwen_audio_group.add_argument("--qwen-framer-srt-path", type=str, default=None,
+                           help="SRT file path for --qwen-framer srt-source")
+    qwen_audio_group.add_argument("--qwen-sensitivity", type=str, default="balanced",
+                           choices=["conservative", "balanced", "aggressive"],
+                           help="Sensitivity preset for Qwen segmenter config: "
+                                "aggressive (low threshold, max capture), "
+                                "balanced (default), "
+                                "conservative (high threshold, fewer false positives)")
+    qwen_audio_group.add_argument("--qwen-vad-threshold", type=float, default=None,
+                           help="VAD speech detection threshold (overrides sensitivity preset)")
+    qwen_audio_group.add_argument("--qwen-vad-padding", type=int, default=None,
+                           help="VAD speech padding in ms (overrides sensitivity preset)")
+
+    # ── Qwen3-ASR: Generation ─────────────────────────────────────────────
+    qwen_gen_group = parser.add_argument_group("Qwen3-ASR: Generation")
+    qwen_gen_group.add_argument("--qwen-batch-size", type=int, default=1,
+                           help="Maximum inference batch size (default: 1 for accuracy)")
+    qwen_gen_group.add_argument("--qwen-max-tokens", type=int, default=4096,
+                           help="Maximum tokens to generate (default: 4096, supports ~10 min audio)")
+    qwen_gen_group.add_argument("--qwen-repetition-penalty", type=float, default=1.1,
+                           help="Repetition penalty (1.0=off, >1.0=penalize repeats; default: 1.1)")
+    qwen_gen_group.add_argument("--qwen-max-tokens-per-second", type=float, default=20.0,
+                           help="Dynamic token budget per audio second (0=disabled; default: 20.0)")
+
+    # ── Qwen3-ASR: Alignment ─────────────────────────────────────────────
+    qwen_align_group = parser.add_argument_group("Qwen3-ASR: Alignment")
+    qwen_align_group.add_argument("--qwen-timestamps", type=str, default="word",
+                           choices=["word", "none"],
+                           help="Timestamp granularity: 'word' (ForcedAligner) or 'none' (default: word)")
+    qwen_align_group.add_argument("--qwen-aligner", type=str,
+                           default="Qwen/Qwen3-ForcedAligner-0.6B",
+                           help="ForcedAligner model ID (default: Qwen/Qwen3-ForcedAligner-0.6B)")
+    qwen_align_group.add_argument("--qwen-assembly-cleaner", dest="qwen_assembly_cleaner",
+                           action="store_true", default=True,
+                           help="Enable pre-alignment text cleaning (default: enabled)")
+    qwen_align_group.add_argument("--no-qwen-assembly-cleaner", dest="qwen_assembly_cleaner",
+                           action="store_false",
+                           help="Disable pre-alignment text cleaning")
+    qwen_align_group.add_argument("--qwen-timestamp-mode", type=str, default="aligner_vad_fallback",
+                           choices=["aligner_interpolation", "aligner_vad_fallback", "aligner_only", "vad_only"],
+                           help="Timestamp resolution mode (default: aligner_vad_fallback)")
+    qwen_align_group.add_argument("--qwen-stepdown", dest="qwen_stepdown",
+                           action="store_true", default=True,
+                           help="Adaptive step-down: retry collapsed groups at fallback size (default: enabled)")
+    qwen_align_group.add_argument("--no-qwen-stepdown", dest="qwen_stepdown",
+                           action="store_false",
+                           help="Disable adaptive step-down")
+    qwen_align_group.add_argument("--qwen-stepdown-initial-group", type=float, default=None,
+                           help="Tier 1 group duration for step-down (pipeline default: 6.0)")
+    qwen_align_group.add_argument("--qwen-stepdown-fallback-group", type=float, default=None,
+                           help="Tier 2 fallback group duration for step-down (pipeline default: 6.0)")
+
+    # ── Qwen3-ASR: Output ─────────────────────────────────────────────────
+    qwen_output_group = parser.add_argument_group("Qwen3-ASR: Output")
+    qwen_output_group.add_argument("--qwen-regroup", type=str, default="off",
+                           choices=["standard", "sentence_only", "off"],
+                           help="Subtitle regrouping mode: 'off' (frame-native, one subtitle per frame), "
+                                "'standard' (full REGROUP_JAV), 'sentence_only' (punctuation + caps only)")
+    qwen_output_group.add_argument("--qwen-postprocess-preset", type=str, default="high_moan",
+                           choices=["default", "high_moan", "narrative"],
+                           help="Subtitle regrouping preset (default: high_moan for JAV)")
+    qwen_output_group.add_argument("--qwen-japanese-postprocess", dest="qwen_japanese_postprocess",
+                           action="store_true", default=False,
+                           help=argparse.SUPPRESS)
+    qwen_output_group.add_argument("--no-qwen-japanese-postprocess", dest="qwen_japanese_postprocess",
+                           action="store_false",
+                           help=argparse.SUPPRESS)
+
+    # Decoupled Pipeline Options (IMPL-001 Phase 2)
+    decoupled_group = parser.add_argument_group(
+        "Decoupled Pipeline Options (--pipeline decoupled)",
+        "Model-agnostic pipeline using the DecoupledSubtitlePipeline orchestrator. "
+        "Backends are selected by name; new models are deployed by registering a "
+        "TextGenerator — no pipeline code changes needed."
+    )
+    decoupled_group.add_argument("--pipeline", type=str, default=None,
+                                 choices=["decoupled"],
+                                 help="Use the generic decoupled pipeline with component selection. "
+                                      "Overrides --mode when specified.")
+    decoupled_group.add_argument("--pipeline-config", type=str, default=None,
+                                 help="Path to a YAML pipeline config file. Provides defaults for all "
+                                      "decoupled pipeline options; CLI args override YAML values. "
+                                      "Implies --pipeline decoupled. "
+                                      "See config/v4/ecosystems/pipelines/decoupled.yaml for format.")
+    decoupled_group.add_argument("--generator", type=str, default=None,
+                                 help="TextGenerator backend (default: qwen3)")
+    decoupled_group.add_argument("--framer", type=str, default=None,
+                                 help="TemporalFramer backend: full-scene (default), vad-grouped, srt-source, manual")
+    decoupled_group.add_argument("--aligner", type=str, default=None,
+                                 help="TextAligner backend: qwen3 (default), none (skip alignment)")
+    decoupled_group.add_argument("--cleaner", type=str, default=None,
+                                 help="TextCleaner backend: qwen3 (default), passthrough (skip cleaning)")
+    decoupled_group.add_argument("--generator-config", type=str, default=None,
+                                 help="JSON config for generator backend (e.g., "
+                                      "'{\"model_id\": \"...\", \"batch_size\": 4}')")
+    decoupled_group.add_argument("--framer-config", type=str, default=None,
+                                 help="JSON config for framer backend (e.g., "
+                                      "'{\"srt_path\": \"guide.srt\"}' for srt-source)")
+    decoupled_group.add_argument("--cleaner-config", type=str, default=None,
+                                 help="JSON config for cleaner backend")
+    decoupled_group.add_argument("--aligner-config", type=str, default=None,
+                                 help="JSON config for aligner backend")
+    decoupled_group.add_argument("--context", type=str, default=None,
+                                 help="Context string for ASR (e.g., speaker names, domain terminology). "
+                                      "Used with --pipeline decoupled.")
+    decoupled_group.add_argument("--context-file", type=str, default=None,
+                                 help="Path to text file with glossary/context terms for contextual biasing. "
+                                      "Used with --pipeline decoupled.")
+    decoupled_group.add_argument("--timestamp-mode", type=str, default=None,
+                                 choices=["aligner_interpolation", "aligner_vad_fallback",
+                                          "aligner_only", "vad_only"],
+                                 help="Timestamp resolution mode (default: aligner_interpolation)")
+    decoupled_group.add_argument("--no-step-down", dest="no_step_down",
+                                 action="store_true", default=False,
+                                 help="Disable step-down retry on alignment collapse. "
+                                      "Collapsed scenes use proportional recovery directly.")
+    decoupled_group.add_argument("--step-down-attempts", type=int, default=None,
+                                 help="Number of step-down retry attempts (0 = disabled, default: 1)")
+
+    parser.add_argument("--version", action="version", version=f"WhisperJAV {__version__}")
+
+    return parser.parse_args()
+
+
+def add_signatures_to_srt(srt_path: str, producer_credit: str = None,
+                          add_technical_sig: bool = True,
+                          mode: str = "fidelity",
+                          sensitivity: str = "balanced",
+                          version: str = __version__):
+    """Add producer credit and/or technical signature to SRT file.
+
+    Args:
+        srt_path: Path to the SRT file to modify
+        producer_credit: Optional producer credit text to add at beginning
+        add_technical_sig: Whether to add technical signature at end
+        mode: Processing mode used (faster/fast/fidelity)
+        sensitivity: Sensitivity level used
+        version: WhisperJAV version
+    """
+    import pysrt
+    
+    try:
+        srt_path = Path(srt_path)
+        if not srt_path.exists():
+            logger.warning(f"SRT file not found for signature addition: {srt_path}")
+            return
+            
+        subs = pysrt.open(str(srt_path), encoding='utf-8')
+        if not subs or len(subs) == 0:
+            logger.debug(f"Empty or invalid SRT file, skipping signatures: {srt_path}")
+            return
+        
+        # Add producer credit at beginning if provided
+        if producer_credit and producer_credit.strip():
+            credit_sub = pysrt.SubRipItem(
+                index=0,
+                start=pysrt.SubRipTime(milliseconds=0),
+                end=pysrt.SubRipTime(milliseconds=100),
+                text=producer_credit.strip()
+            )
+            
+            # Reindex existing subtitles
+            for sub in subs:
+                sub.index += 1
+            
+            # Insert credit at beginning
+            subs.insert(0, credit_sub)
+            logger.debug(f"Added producer credit: {producer_credit}")
+        
+        # Add technical signature at end if enabled
+        if add_technical_sig:
+            last_sub = subs[-1]
+            
+            # Format signature text (compact format)
+            sig_text = f"WhisperJAV {version} | {mode.capitalize()}/{sensitivity.capitalize()}"
+            
+            # Calculate timing (500ms after last subtitle ends)
+            start_ms = last_sub.end.ordinal + 500
+            end_ms = start_ms + 2000
+            
+            tech_sig = pysrt.SubRipItem(
+                index=last_sub.index + 1,
+                start=pysrt.SubRipTime(milliseconds=start_ms),
+                end=pysrt.SubRipTime(milliseconds=end_ms),
+                text=sig_text
+            )
+            
+            subs.append(tech_sig)
+            logger.debug(f"Added technical signature: {sig_text}")
+        
+        # Save back to file
+        subs.save(str(srt_path), encoding='utf-8')
+        logger.debug(f"Signatures added successfully to {srt_path}")
+        
+    except Exception as e:
+        logger.warning(f"Could not add signatures to {srt_path}: {e}")
+        # Don't fail the whole process if signatures can't be added
+
+
+def apply_vtt_conversion(srt_path: str, output_format: str) -> None:
+    """Convert SRT to VTT if requested by --output-format, and optionally remove the SRT.
+
+    Args:
+        srt_path: Path to the SRT file.
+        output_format: "srt" (no-op), "vtt" (convert and remove SRT), or "both" (convert, keep SRT).
+    """
+    if output_format == "srt" or not srt_path:
+        return
+    srt = Path(srt_path)
+    if not srt.exists():
+        return
+    try:
+        vtt_path = convert_srt_to_vtt(srt)
+        if output_format == "vtt":
+            srt.unlink()
+            logger.info(f"Removed SRT (--output-format vtt): {srt.name}")
+    except Exception as e:
+        logger.warning(f"VTT conversion failed for {srt}: {e}")
+
+
+def cleanup_temp_directory(temp_dir: str):
+    """Clean up the temporary directory after processing."""
+    temp_path = Path(temp_dir)
+    
+    if not temp_path.exists():
+        return
+    
+    if temp_path.name == "whisperjav" and temp_path.parent == Path(tempfile.gettempdir()):
+        logger.debug(f"Cleaning up WhisperJAV temp directory: {temp_path}")
+        try:
+            shutil.rmtree(temp_path, ignore_errors=True)
+            logger.debug("Temp directory cleaned up successfully")
+        except Exception as e:
+            logger.error(f"Error removing temp directory: {e}")
+    else:
+        logger.debug(f"Cleaning up temp directory contents: {temp_path}")
+        try:
+            subdirs_to_clean = ["scenes", "enhanced_scenes", "scene_srts", "raw_subs"]
+            for subdir in subdirs_to_clean:
+                subdir_path = temp_path / subdir
+                if subdir_path.exists():
+                    shutil.rmtree(subdir_path, ignore_errors=True)
+                    logger.debug(f"Removed temp subdirectory: {subdir_path}")
+            
+            for file in temp_path.glob("*"):
+                if file.is_file():
+                    file.unlink()
+                    logger.debug(f"Removed temp file: {file}")
+                    
+            logger.info("Temp directory contents cleaned up successfully")
+        except Exception as e:
+            logger.error(f"Error cleaning up temp directory: {e}")
+
+
+def aggregate_subtitle_metrics(metadata_entries: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Aggregate subtitle/filter metrics across successful files."""
+    totals = {
+        "files_processed": 0,
+        "raw_subtitles": 0,
+        "final_subtitles": 0,
+        "hallucinations_removed": 0,
+        "repetitions_removed": 0,
+        "logprob_filtered": 0,
+        "cps_filtered": 0,
+        "nonverbal_filtered": 0,
+        "empty_removed": 0,
+        "other_removed": 0,
+        "processing_time_seconds": 0.0
+    }
+
+    for metadata in metadata_entries:
+        if not metadata:
+            continue
+
+        summary = metadata.get("summary", {})
+        quality_metrics = summary.get("quality_metrics", {})
+
+        totals["files_processed"] += 1
+        totals["raw_subtitles"] += int(summary.get("final_subtitles_raw", 0) or 0)
+        totals["final_subtitles"] += int(summary.get("final_subtitles_refined", 0) or 0)
+        totals["hallucinations_removed"] += int(quality_metrics.get("hallucinations_removed", 0) or 0)
+        totals["repetitions_removed"] += int(quality_metrics.get("repetitions_removed", 0) or 0)
+        totals["logprob_filtered"] += int(quality_metrics.get("logprob_filtered", 0) or 0)
+        totals["cps_filtered"] += int(quality_metrics.get("cps_filtered", 0) or 0)
+        totals["nonverbal_filtered"] += int(quality_metrics.get("nonverbal_filtered", 0) or 0)
+
+        totals["processing_time_seconds"] += float(
+            summary.get("total_processing_time_seconds", 0.0) or 0.0
+        )
+
+        empty_removed = int(quality_metrics.get("empty_removed", 0) or 0)
+        totals["empty_removed"] += empty_removed
+
+        other_removed = empty_removed - (
+            int(quality_metrics.get("hallucinations_removed", 0) or 0)
+            + int(quality_metrics.get("repetitions_removed", 0) or 0)
+        )
+        if other_removed < 0:
+            other_removed = 0
+        totals["other_removed"] += other_removed
+
+    return totals
+
+
+def print_subtitle_metrics(totals: Dict[str, int]):
+    """Pretty-print aggregated subtitle/filter metrics."""
+    if not totals or totals.get("files_processed", 0) == 0:
+        return
+
+    print("\nSubtitle Filter Totals")
+    print("-" * 50)
+    print(f"Files with metrics : {totals['files_processed']}")
+    print(f"Raw subtitles     : {totals['raw_subtitles']}")
+    print(f"Final subtitles   : {totals['final_subtitles']}")
+    print("Filter removals:")
+    print(f"  Logprob threshold : {totals['logprob_filtered']}")
+    print(f"  Non-verbal filter : {totals['nonverbal_filtered']}")
+    print(f"  CPS limiter       : {totals['cps_filtered']}")
+    print(f"  Hallucination cut : {totals['hallucinations_removed']}")
+    print(f"  Repetition cull   : {totals['repetitions_removed']}")
+    print(f"  Other removals    : {totals['other_removed']}")
+    discrepancy = (totals['raw_subtitles'] - totals['final_subtitles']) - (
+        totals['logprob_filtered'] + totals['nonverbal_filtered'] + totals['cps_filtered'] +
+        totals['hallucinations_removed'] + totals['repetitions_removed'] + totals['other_removed']
+    )
+    if discrepancy:
+        print(f"  Untracked delta    : {discrepancy}")
+
+
+def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolved_config: Dict):
+    """Process files synchronously with enhanced progress reporting."""
+    
+    # Import unified progress components at function start
+    from whisperjav.utils.unified_progress import UnifiedProgressManager, VerbosityLevel as UnifiedVerbosityLevel
+    from whisperjav.utils.progress_adapter import ProgressDisplayAdapter
+    
+    # Determine verbosity level from args or config
+    verbosity_mapping = {
+        'quiet': UnifiedVerbosityLevel.QUIET,
+        'summary': UnifiedVerbosityLevel.STANDARD,  # Map summary to standard
+        'standard': UnifiedVerbosityLevel.STANDARD,
+        'normal': UnifiedVerbosityLevel.STANDARD,   # Map normal to standard
+        'detailed': UnifiedVerbosityLevel.DETAILED,
+        'verbose': UnifiedVerbosityLevel.DEBUG,     # Map verbose to debug
+        'debug': UnifiedVerbosityLevel.DEBUG
+    }
+    
+    if args.verbosity:
+        verbosity = verbosity_mapping.get(args.verbosity, UnifiedVerbosityLevel.STANDARD)
+    else:
+        # Get from config manager
+        config_manager = ConfigManager(args.config)
+        ui_prefs = config_manager.get_ui_preferences()
+        verbosity_str = ui_prefs.get('console_verbosity', 'summary')
+        verbosity = verbosity_mapping.get(verbosity_str, UnifiedVerbosityLevel.STANDARD)
+    
+    enhancement_kwargs = {
+        "adaptive_classification": args.adaptive_classification,
+        "adaptive_audio_enhancement": args.adaptive_audio_enhancement,
+        "smart_postprocessing": args.smart_postprocessing
+    }
+
+    # Create parameter tracer for real-time observability (if requested)
+    tracer = create_tracer(args.trace_params)
+    if args.trace_params:
+        # Emit initial configuration snapshot
+        tracer.emit_config(
+            mode=args.mode,
+            sensitivity=args.sensitivity,
+            resolved_config=resolved_config,
+            cli_args={
+                "model": args.model,
+                "language": getattr(args, 'language', 'japanese'),
+                "subs_language": args.subs_language,
+                "ensemble": getattr(args, 'ensemble', False),
+                "scene_detection_method": getattr(args, 'scene_detection_method', None),
+            }
+        )
+        logger.info(f"Parameter tracing enabled: {args.trace_params}")
+
+    # Initialize unified progress system for better UX and reduced spam
+    if args.no_progress:
+        from whisperjav.utils.progress_adapter import DummyProgressAdapter
+        progress = DummyProgressAdapter()
+    else:
+        # Create unified manager and adapter
+        unified_manager = UnifiedProgressManager(verbosity=verbosity)
+        unified_manager.total_files = len(media_files)  # Store for reference
+        progress = ProgressDisplayAdapter(unified_manager)
+    
+    # Detect "source" sentinel: save SRT next to each input video
+    output_to_source = args.output_dir.lower().strip() == "source"
+
+    pipeline_args = {
+        "output_dir": str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir,
+        "temp_dir": args.temp_dir,
+        "keep_temp_files": args.keep_temp,
+        "save_metadata_json": getattr(args, 'debug', False),  # --debug enables metadata JSON preservation
+        "subs_language": args.subs_language,
+        "resolved_config": resolved_config,
+        "progress_display": progress,
+        "parameter_tracer": tracer,
+        **enhancement_kwargs
+    }
+
+    # Select pipeline
+    # --pipeline takes priority over --mode when specified
+    if getattr(args, 'pipeline', None) == "decoupled":
+        # Decoupled pipeline — model-agnostic, component-driven (IMPL-001 Phase 2)
+        from whisperjav.pipelines.decoupled_pipeline import (
+            DecoupledPipeline,
+            load_pipeline_config,
+        )
+        initial_output_dir = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
+
+        # 1. Load YAML base config (if --pipeline-config supplied)
+        _pipeline_kwargs: Dict[str, Any] = {}
+        if getattr(args, 'pipeline_config', None):
+            try:
+                _pipeline_kwargs = load_pipeline_config(args.pipeline_config)
+            except (FileNotFoundError, ValueError) as e:
+                logger.error("Failed to load --pipeline-config: %s", e)
+                sys.exit(1)
+
+        # 2. Overlay explicit CLI args (non-None = explicitly set by user)
+        _CLI_TO_KWARG = {
+            "generator": "generator_backend",
+            "framer": "framer_backend",
+            "cleaner": "cleaner_backend",
+            "aligner": "aligner_backend",
+            "timestamp_mode": "timestamp_mode",
+            "context": "context",
+            "context_file": "context_file",
+        }
+        for _cli_name, _kwarg_name in _CLI_TO_KWARG.items():
+            _val = getattr(args, _cli_name, None)
+            if _val is not None:
+                _pipeline_kwargs[_kwarg_name] = _val
+
+        # Parse and overlay component JSON configs
+        for _cfg_name in ("generator_config", "framer_config", "cleaner_config", "aligner_config"):
+            _raw = getattr(args, _cfg_name, None)
+            if _raw:
+                try:
+                    _pipeline_kwargs[_cfg_name] = json.loads(_raw)
+                except json.JSONDecodeError as e:
+                    logger.error("Invalid JSON in --%s: %s", _cfg_name.replace("_", "-"), e)
+                    sys.exit(1)
+
+        # Bridge existing CLI args (only if not already set by YAML or explicit CLI args)
+        _language_map = {
+            "japanese": "Japanese", "korean": "Korean",
+            "chinese": "Chinese", "english": "English",
+        }
+        _pipeline_kwargs.setdefault(
+            "language",
+            _language_map.get(getattr(args, 'language', 'japanese'), 'Japanese'),
+        )
+        _pipeline_kwargs.setdefault("subs_language", args.subs_language)
+        if getattr(args, 'scene_detection_method', None):
+            _pipeline_kwargs.setdefault("scene_detector", args.scene_detection_method)
+        if getattr(args, 'speech_segmenter', None):
+            _pipeline_kwargs.setdefault("speech_segmenter", args.speech_segmenter)
+
+        # Step-down CLI args: --no-step-down overrides --step-down-attempts
+        _no_sd = getattr(args, 'no_step_down', False)
+        _sd_attempts = getattr(args, 'step_down_attempts', None)
+        if _no_sd or _sd_attempts == 0:
+            _pipeline_kwargs["stepdown_enabled"] = False
+        elif _sd_attempts is not None and _sd_attempts > 0:
+            _pipeline_kwargs["stepdown_enabled"] = True
+
+        # Dual-track enhancement
+        if getattr(args, 'enhance_for_vad', False):
+            _pipeline_kwargs.setdefault("enhance_for_vad", True)
+
+        # 3. Construct pipeline — DecoupledPipeline defaults fill anything not specified
+        pipeline = DecoupledPipeline(
+            output_dir=initial_output_dir,
+            temp_dir=args.temp_dir,
+            keep_temp_files=args.keep_temp,
+            save_metadata_json=getattr(args, 'debug', False),
+            progress_display=progress,
+            **_pipeline_kwargs,
+        )
+        effective_mode = "decoupled"
+    elif args.mode == "faster":
+        pipeline = FasterPipeline(**pipeline_args)
+        effective_mode = args.mode
+    elif args.mode == "fast":
+        pipeline = FastPipeline(**pipeline_args)
+        effective_mode = args.mode
+    elif args.mode == "balanced":
+        pipeline = BalancedPipeline(**pipeline_args)
+        effective_mode = args.mode
+    elif args.mode == "kotoba-faster-whisper":
+        # Kotoba Faster-Whisper pipeline with scene detection (always on)
+        scene_method = getattr(args, 'scene_detection_method', None) or 'auditok'
+        pipeline = KotobaFasterWhisperPipeline(
+            scene_method=scene_method,
+            **pipeline_args
+        )
+        effective_mode = args.mode
+    elif args.mode == "transformers":
+        # HuggingFace Transformers pipeline with dedicated --hf-* arguments
+        from whisperjav.pipelines.transformers_pipeline import TransformersPipeline
+        initial_output_dir = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
+        pipeline = TransformersPipeline(
+            output_dir=initial_output_dir,
+            temp_dir=args.temp_dir,
+            keep_temp_files=args.keep_temp,
+            save_metadata_json=getattr(args, 'debug', False),  # --debug enables metadata JSON preservation
+            progress_display=progress,
+            hf_model_id=getattr(args, 'hf_model_id', 'kotoba-tech/kotoba-whisper-bilingual-v1.0'),
+            hf_chunk_length=getattr(args, 'hf_chunk_length', 15),
+            hf_stride=getattr(args, 'hf_stride', None),
+            hf_batch_size=getattr(args, 'hf_batch_size', 16),
+            hf_scene=getattr(args, 'hf_scene', 'none'),
+            hf_beam_size=getattr(args, 'hf_beam_size', None),
+            hf_temperature=getattr(args, 'hf_temperature', None),
+            hf_attn=getattr(args, 'hf_attn', 'sdpa'),
+            hf_timestamps=getattr(args, 'hf_timestamps', 'segment'),
+            hf_language=getattr(args, 'hf_language', 'ja'),
+            hf_task='translate' if args.subs_language == 'direct-to-english' else 'transcribe',
+            hf_device=getattr(args, 'hf_device', 'auto'),
+            hf_dtype=getattr(args, 'hf_dtype', 'auto'),
+            subs_language=args.subs_language,
+        )
+        effective_mode = args.mode
+    elif args.mode == "qwen":
+        # Dedicated Qwen3-ASR pipeline (ADR-004)
+        from whisperjav.pipelines.qwen_pipeline import QwenPipeline
+        from whisperjav.ensemble.pass_worker import resolve_qwen_sensitivity, SEGMENTER_PARAMS
+        initial_output_dir = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
+        # Resolve sensitivity preset into segmenter_config
+        _qwen_sensitivity = getattr(args, 'qwen_sensitivity', 'balanced')
+        _qwen_segmenter = getattr(args, 'qwen_segmenter', 'silero-v6.2')
+        # anime-whisper: default to TEN VAD (must override BEFORE sensitivity resolution)
+        _gen_backend_early = getattr(args, 'qwen_generator', 'qwen3')
+        if _gen_backend_early == "anime-whisper":
+            if not any(a.startswith('--qwen-segmenter') for a in sys.argv):
+                _qwen_segmenter = "ten"
+        _user_vad_overrides = {}
+        _vad_thr = getattr(args, 'qwen_vad_threshold', None)
+        if _vad_thr is not None:
+            _user_vad_overrides["threshold"] = _vad_thr
+        _vad_pad = getattr(args, 'qwen_vad_padding', None)
+        if _vad_pad is not None:
+            _user_vad_overrides["speech_pad_ms"] = _vad_pad
+        _resolved_segmenter_config = resolve_qwen_sensitivity(
+            _qwen_segmenter, _qwen_sensitivity, _user_vad_overrides or None
+        )
+        # Build Qwen kwargs — pipeline owns defaults for group duration
+        # and step-down params; CLI only forwards explicit user overrides.
+        qwen_kwargs = {
+            "output_dir": initial_output_dir,
+            "temp_dir": args.temp_dir,
+            "keep_temp_files": args.keep_temp,
+            "save_metadata_json": getattr(args, 'debug', False),
+            "progress_display": progress,
+            "subs_language": args.subs_language,
+            # Context-Aware Chunking
+            "qwen_input_mode": getattr(args, 'qwen_input_mode', 'assembly'),
+            "qwen_safe_chunking": getattr(args, 'qwen_safe_chunking', True),
+            # Scene detection
+            "scene_detector": getattr(args, 'qwen_scene', 'none'),
+            # Speech enhancement
+            "speech_enhancer": getattr(args, 'qwen_enhancer', 'none'),
+            "speech_enhancer_model": getattr(args, 'qwen_enhancer_model', None),
+            "enhance_for_vad": getattr(args, 'enhance_for_vad', False),
+            # Speech segmentation / VAD
+            "speech_segmenter": _qwen_segmenter,
+            "segmenter_config": _resolved_segmenter_config or None,
+            # Adaptive Step-Down
+            "stepdown_enabled": getattr(args, 'qwen_stepdown', True),
+            # Generator backend selection (v1.8.6+)
+            "generator_backend": getattr(args, 'qwen_generator', 'qwen3'),
+            # Qwen ASR
+            "model_id": getattr(args, 'qwen_model_id', 'Qwen/Qwen3-ASR-1.7B'),
+            "device": getattr(args, 'qwen_device', 'auto'),
+            "dtype": getattr(args, 'qwen_dtype', 'auto'),
+            "batch_size": getattr(args, 'qwen_batch_size', 1),
+            "max_new_tokens": getattr(args, 'qwen_max_tokens', 4096),
+            "language": (lambda _l: None if _l in (None, "auto", "") else _l)(getattr(args, 'qwen_language', 'Japanese')),
+            "timestamps": getattr(args, 'qwen_timestamps', 'word'),
+            "aligner_id": getattr(args, 'qwen_aligner', 'Qwen/Qwen3-ForcedAligner-0.6B'),
+            "context": getattr(args, 'qwen_context', ''),
+            "context_file": getattr(args, 'qwen_context_file', None),
+            "attn_implementation": getattr(args, 'qwen_attn', 'auto'),
+            # Timestamp resolution
+            "timestamp_mode": getattr(args, 'qwen_timestamp_mode', 'aligner_vad_fallback'),
+            # Japanese post-processing
+            "japanese_postprocess": getattr(args, 'qwen_japanese_postprocess', False),
+            "postprocess_preset": getattr(args, 'qwen_postprocess_preset', 'high_moan'),
+            # Subtitle regrouping (O1)
+            "regroup_mode": getattr(args, 'qwen_regroup', 'standard'),
+            # Temporal framing for assembly mode (GAP-5)
+            "qwen_framer": getattr(args, 'qwen_framer', 'vad-grouped'),
+            "framer_srt_path": getattr(args, 'qwen_framer_srt_path', None),
+            # Assembly text cleaner
+            "assembly_cleaner": getattr(args, 'qwen_assembly_cleaner', True),
+            # Generation safety controls
+            "repetition_penalty": getattr(args, 'qwen_repetition_penalty', 1.1),
+            "max_tokens_per_audio_second": getattr(args, 'qwen_max_tokens_per_second', 20.0),
+        }
+        # Pipeline-owned defaults: only forward when user explicitly sets a value
+        _scene_min = getattr(args, 'qwen_scene_min_duration', None)
+        if _scene_min is not None:
+            qwen_kwargs["scene_min_duration"] = _scene_min
+        _scene_max = getattr(args, 'qwen_scene_max_duration', None)
+        if _scene_max is not None:
+            qwen_kwargs["scene_max_duration"] = _scene_max
+        _max_grp = getattr(args, 'qwen_max_group_duration', None)
+        if _max_grp is not None:
+            qwen_kwargs["segmenter_max_group_duration"] = _max_grp
+        _chunk_thr = getattr(args, 'qwen_chunk_threshold', None)
+        if _chunk_thr is not None:
+            qwen_kwargs["segmenter_chunk_threshold"] = _chunk_thr
+        _sd_init = getattr(args, 'qwen_stepdown_initial_group', None)
+        if _sd_init is not None:
+            qwen_kwargs["stepdown_initial_group"] = _sd_init
+        _sd_fb = getattr(args, 'qwen_stepdown_fallback_group', None)
+        if _sd_fb is not None:
+            qwen_kwargs["stepdown_fallback_group"] = _sd_fb
+        # When anime-whisper generator is selected, override ASR model defaults
+        # unless the user explicitly set them via CLI flags
+        _gen_backend = qwen_kwargs.get("generator_backend", "qwen3")
+        if _gen_backend == "anime-whisper":
+            if not any(a.startswith('--qwen-model-id') for a in sys.argv):
+                qwen_kwargs["model_id"] = "litagin/anime-whisper"
+            if not any(a.startswith('--qwen-timestamp-mode') for a in sys.argv):
+                qwen_kwargs["timestamp_mode"] = "vad_only"
+            if not any(a.startswith('--qwen-assembly-cleaner') for a in sys.argv):
+                qwen_kwargs["assembly_cleaner"] = False
+            if not any(a.startswith('--qwen-stepdown') for a in sys.argv):
+                qwen_kwargs["stepdown_enabled"] = False
+            if not any(a.startswith('--qwen-chunk-threshold') for a in sys.argv):
+                qwen_kwargs["segmenter_chunk_threshold"] = 0.5
+            if not any(a.startswith('--qwen-max-group-duration') for a in sys.argv):
+                qwen_kwargs["segmenter_max_group_duration"] = 5.0
+
+        pipeline = QwenPipeline(**qwen_kwargs)
+        effective_mode = args.mode
+    else:  # fidelity
+        pipeline = FidelityPipeline(**pipeline_args)
+        effective_mode = args.mode
+    
+    all_stats, failed_files = [], []
+    
+    # Calculate expected output lang_code for skip-existing check
+    if args.subs_language == 'direct-to-english':
+        output_lang_code = 'en'
+    else:
+        output_lang_code = LANGUAGE_CODE_MAP.get(getattr(args, 'language', 'japanese'), 'ja')
+
+    skipped_count = 0
+
+    try:
+        for i, media_info in enumerate(media_files, 1):
+            file_path_str = media_info.get('path', 'Unknown File')
+            file_name = Path(file_path_str).name
+            media_basename = media_info.get('basename', Path(file_path_str).stem)
+
+            # Check if output already exists (--skip-existing)
+            if getattr(args, 'skip_existing', False):
+                if output_to_source:
+                    expected_dir = Path(file_path_str).parent
+                else:
+                    expected_dir = Path(args.output_dir)
+                expected_srt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.srt"
+                expected_vtt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.vtt"
+                if expected_srt.exists() or expected_vtt.exists():
+                    logger.info(f"Skipping (output exists): {file_name}")
+                    skipped_count += 1
+                    all_stats.append({"file": file_path_str, "status": "skipped", "reason": "output_exists"})
+                    continue
+
+            # Per-file output directory override for "source" mode
+            if output_to_source:
+                per_file_dir = Path(file_path_str).parent
+                pipeline.output_dir = per_file_dir
+                per_file_dir.mkdir(parents=True, exist_ok=True)
+
+            progress.set_current_file(file_path_str, i)
+
+            try:
+                metadata = pipeline.process(media_info)
+                all_stats.append({"file": file_path_str, "status": "success", "metadata": metadata})
+                
+                subtitle_count = metadata.get("summary", {}).get("final_subtitles_refined", 0)
+                output_path = metadata.get("output_files", {}).get("final_srt", "")
+                
+                # Add signatures to the generated subtitle file
+                if output_path and Path(output_path).exists():
+                    add_signatures_to_srt(
+                        srt_path=output_path,
+                        producer_credit=args.credit if hasattr(args, 'credit') else None,
+                        add_technical_sig=not args.no_signature if hasattr(args, 'no_signature') else True,
+                        mode=effective_mode,
+                        sensitivity=args.sensitivity,
+                        version=__version__
+                    )
+
+                # Translation step (if requested)
+                if args.translate and output_path:
+                    try:
+                        logger.info("Starting translation...")
+
+                        # Call translation service directly (no subprocess)
+                        translated_path = translate_with_config(
+                            input_path=output_path,
+                            provider=args.translate_provider,
+                            target_lang=args.translate_target,
+                            tone=args.translate_tone,
+                            api_key=getattr(args, 'translate_api_key', None),
+                            model=getattr(args, 'translate_model', None),
+                            stream=getattr(args, 'stream', False),
+                            debug=getattr(args, 'debug', False),
+                            extra_context=build_translation_context(args),
+                            n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
+                            endpoint=getattr(args, 'translate_endpoint', None)
+                        )
+
+                        if translated_path:
+                            metadata.setdefault("output_files", {})["translated_srt"] = str(translated_path)
+                            logger.info(f"Translation complete: {translated_path.name}")
+                        else:
+                            logger.error("Translation failed: no output generated")
+
+                    except ConfigurationError as e:
+                        logger.error(f"Translation configuration error: {e}")
+                        # Don't re-raise - continue with next file
+                    except TranslationError as e:
+                        logger.error(f"Translation failed: {e}")
+                        # Don't re-raise - continue with next file
+                    except FileNotFoundError as e:
+                        logger.error(f"Translation failed: {e}")
+                        # Don't re-raise - continue with next file
+                    except Exception as e:
+                        logger.error(f"Translation failed: {e}")
+                        # Don't re-raise - continue with next file
+
+                # VTT conversion (if requested via --output-format)
+                output_format = getattr(args, 'output_format', 'srt')
+                if output_format != 'srt':
+                    apply_vtt_conversion(output_path, output_format)
+                    # Also convert translated SRT if present
+                    translated_srt = metadata.get("output_files", {}).get("translated_srt", "")
+                    if translated_srt:
+                        apply_vtt_conversion(translated_srt, output_format)
+
+                progress.show_file_complete(file_name, subtitle_count, output_path)
+                
+                progress.update_overall(1)
+                
+            except Exception as e:
+                progress.show_message(f"Failed: {file_name} - {str(e)}", "error", 3.0)
+                logger.error(f"Failed to process {file_path_str}: {e}", exc_info=True)
+                failed_files.append(file_path_str)
+                all_stats.append({"file": file_path_str, "status": "failed", "error": str(e)})
+                progress.update_overall(1)
+                
+    finally:
+        # Ensure pipeline cleanup is called even if an exception occurs
+        # This releases GPU memory and prevents VRAM leaks
+        if pipeline is not None:
+            try:
+                pipeline.cleanup()
+            except Exception as cleanup_error:
+                logger.error(f"Error during pipeline cleanup: {cleanup_error}")
+
+        # NOTE: safe_cleanup_immortal_asr() is intentionally NOT called here.
+        # The ctranslate2 C++ destructor crashes with 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)
+        # even during "controlled" cleanup — this is a native Windows structured exception
+        # that Python's try/except CANNOT catch. If the crash occurs here, os._exit(0) in
+        # main() never executes, and the user sees exit code 3221226505.
+        #
+        # The correct fix: skip ALL destructor-triggering cleanup. The nuclear exit
+        # (os._exit(0)) in main() terminates the process cleanly, and the OS kernel
+        # reclaims all GPU memory. No resource leak, no crash.
+        # See: https://github.com/meizhong986/WhisperJAV/issues/125
+
+        progress.close()
+    
+    successful_metadata = [
+        entry.get("metadata")
+        for entry in all_stats
+        if entry.get("status") == "success" and isinstance(entry.get("metadata"), dict)
+    ]
+    subtitle_totals = aggregate_subtitle_metrics(successful_metadata)
+
+    # Print summary
+    print("\n" + "="*50)
+    print("PROCESSING SUMMARY")
+    print("="*50)
+    print(f"Total files: {len(media_files)}")
+    print(f"Successful: {len(media_files) - len(failed_files) - skipped_count}")
+    if skipped_count > 0:
+        print(f"Skipped (already processed): {skipped_count}")
+    print(f"Failed: {len(failed_files)}")
+    if subtitle_totals.get("processing_time_seconds"):
+        total_time = subtitle_totals["processing_time_seconds"]
+        print(f"Processing time (s): {total_time:.2f}")
+        if subtitle_totals.get("files_processed"):
+            avg_time = total_time / subtitle_totals["files_processed"]
+            print(f"Average per file (s): {avg_time:.2f}")
+    
+    if failed_files:
+        print("\nFailed files:")
+        for file in failed_files:
+            print(f"  - {file}")
+
+    print_subtitle_metrics(subtitle_totals)
+    
+    if args.stats_file:
+        with open(args.stats_file, 'w', encoding='utf-8') as f:
+            json.dump(all_stats, f, indent=2, ensure_ascii=False)
+        print(f"\nStatistics saved to: {args.stats_file}")
+
+    # Close parameter tracer (flushes remaining data)
+    tracer.close()
+
+    if not args.keep_temp:
+        cleanup_temp_directory(args.temp_dir)
+
+
+def process_files_async(media_files: List[Dict], args: argparse.Namespace, resolved_config: Dict):
+    """Process files asynchronously using the new async processor."""
+    
+    # Determine verbosity
+    if args.verbosity:
+        verbosity = VerbosityLevel(args.verbosity)
+    else:
+        config_manager = ConfigManager(args.config)
+        ui_prefs = config_manager.get_ui_preferences()
+        verbosity = VerbosityLevel(ui_prefs.get('console_verbosity', 'summary'))
+    
+    # Map language name to Whisper language code
+    language_code = LANGUAGE_CODE_MAP.get(args.language, 'ja')
+
+    # Detect "source" sentinel for async mode
+    output_to_source = args.output_dir.lower().strip() == "source"
+
+    # Update resolved config with runtime options
+    resolved_config['output_dir'] = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
+    resolved_config['temp_dir'] = args.temp_dir
+    resolved_config['keep_temp_files'] = args.keep_temp
+    resolved_config['subs_language'] = args.subs_language
+    resolved_config['language'] = language_code  # Whisper language code
+    
+    # Enhancement options
+    for opt in ['adaptive_classification', 'adaptive_audio_enhancement', 'smart_postprocessing']:
+        resolved_config[opt] = getattr(args, opt)
+    
+    # Add scene detection method for kotoba pipeline
+    resolved_config['scene_method'] = getattr(args, 'scene_detection_method', None) or 'auditok'
+    
+    # Create async manager
+    def progress_callback(message: Dict):
+        """Handle progress messages."""
+        msg_type = message.get('type')
+        if msg_type == 'file_start':
+            print(f"\nProcessing: {message['filename']}")
+        elif msg_type == 'task_complete':
+            if message['success']:
+                print(f"✓ Completed: {message['task_id']}")
+            else:
+                print(f"✗ Failed: {message['task_id']} - {message.get('error', 'Unknown error')}")
+    
+    manager = AsyncPipelineManager(
+        ui_update_callback=progress_callback,
+        verbosity=verbosity
+    )
+
+    # Calculate expected output lang_code for skip-existing check
+    if args.subs_language == 'direct-to-english':
+        output_lang_code = 'en'
+    else:
+        output_lang_code = language_code
+
+    # Filter out files with existing outputs if --skip-existing is set
+    skipped_files = []
+    files_to_process = media_files
+    if getattr(args, 'skip_existing', False):
+        files_to_process = []
+        for media_info in media_files:
+            file_path_str = media_info.get('path', 'Unknown File')
+            media_basename = media_info.get('basename', Path(file_path_str).stem)
+            if output_to_source:
+                expected_dir = Path(file_path_str).parent
+            else:
+                expected_dir = Path(args.output_dir)
+            expected_srt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.srt"
+            expected_vtt = expected_dir / f"{media_basename}.{output_lang_code}.whisperjav.vtt"
+            if expected_srt.exists() or expected_vtt.exists():
+                logger.info(f"Skipping (output exists): {Path(file_path_str).name}")
+                skipped_files.append(file_path_str)
+            else:
+                files_to_process.append(media_info)
+
+        if skipped_files:
+            print(f"\nSkipping {len(skipped_files)} files with existing outputs")
+
+    try:
+        # Process files
+        print(f"\nProcessing {len(files_to_process)} files asynchronously...")
+        task_ids = manager.process_files(files_to_process, args.mode, resolved_config)
+        
+        # Get actual task objects from the processor
+        tasks = []
+        for task_id in task_ids:
+            task = manager.processor.get_task_status(task_id)
+            if task:
+                tasks.append(task)
+        
+        # Add signatures to successfully processed files
+        for task in tasks:
+            if task.status == ProcessingStatus.COMPLETED and hasattr(task, 'result'):
+                # Try to get the output path from the task result
+                if isinstance(task.result, dict):
+                    output_path = task.result.get("output_files", {}).get("final_srt", "")
+                    if output_path and Path(output_path).exists():
+                        add_signatures_to_srt(
+                            srt_path=output_path,
+                            producer_credit=args.credit if hasattr(args, 'credit') else None,
+                            add_technical_sig=not args.no_signature if hasattr(args, 'no_signature') else True,
+                            mode=args.mode,
+                            sensitivity=args.sensitivity,
+                            version=__version__
+                        )
+
+                        # Translation step (if requested)
+                        if args.translate and output_path:
+                            try:
+                                logger.info("Starting translation...")
+
+                                # Call translation service directly (no subprocess)
+                                translated_path = translate_with_config(
+                                    input_path=output_path,
+                                    provider=args.translate_provider,
+                                    target_lang=args.translate_target,
+                                    tone=args.translate_tone,
+                                    api_key=getattr(args, 'translate_api_key', None),
+                                    model=getattr(args, 'translate_model', None),
+                                    stream=getattr(args, 'stream', False),
+                                    debug=getattr(args, 'debug', False),
+                                    extra_context=build_translation_context(args),
+                                    n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
+                                    endpoint=getattr(args, 'translate_endpoint', None)
+                                )
+
+                                if translated_path:
+                                    task.result.setdefault("output_files", {})["translated_srt"] = str(translated_path)
+                                    logger.info(f"Translation complete: {translated_path.name}")
+                                else:
+                                    logger.error("Translation failed: no output generated")
+
+                            except ConfigurationError as e:
+                                logger.error(f"Translation configuration error: {e}")
+                                # Don't re-raise - continue with next file
+                            except TranslationError as e:
+                                logger.error(f"Translation failed: {e}")
+                                # Don't re-raise - continue with next file
+                            except FileNotFoundError as e:
+                                logger.error(f"Translation failed: {e}")
+                                # Don't re-raise - continue with next file
+                            except Exception as e:
+                                logger.error(f"Translation failed: {e}")
+                                # Don't re-raise - continue with next file
+
+                        # VTT conversion (if requested via --output-format)
+                        output_format = getattr(args, 'output_format', 'srt')
+                        if output_format != 'srt':
+                            apply_vtt_conversion(output_path, output_format)
+                            translated_srt = task.result.get("output_files", {}).get("translated_srt", "")
+                            if translated_srt:
+                                apply_vtt_conversion(translated_srt, output_format)
+
+        # Summarize results
+        successful = sum(1 for t in tasks if t.status == ProcessingStatus.COMPLETED)
+        failed = sum(1 for t in tasks if t.status == ProcessingStatus.FAILED)
+        cancelled = sum(1 for t in tasks if t.status == ProcessingStatus.CANCELLED)
+        subtitle_totals = aggregate_subtitle_metrics([
+            t.result for t in tasks
+            if t.status == ProcessingStatus.COMPLETED and isinstance(t.result, dict)
+        ])
+        
+        print("\n" + "="*50)
+        print("ASYNC PROCESSING SUMMARY")
+        print("="*50)
+        print(f"Total files: {len(media_files)}")
+        print(f"Successful: {successful}")
+        if len(skipped_files) > 0:
+            print(f"Skipped (already processed): {len(skipped_files)}")
+        print(f"Failed: {failed}")
+        if cancelled > 0:
+            print(f"Cancelled: {cancelled}")
+
+        print_subtitle_metrics(subtitle_totals)
+        
+        # Save stats if requested
+        if args.stats_file:
+            stats = []
+            for task in tasks:
+                stats.append({
+                    'file': task.media_info['path'],
+                    'status': task.status.value,
+                    'duration': task.end_time - task.start_time if task.end_time else None,
+                    'error': str(task.error) if task.error else None
+                })
+            
+            with open(args.stats_file, 'w', encoding='utf-8') as f:
+                json.dump(stats, f, indent=2, ensure_ascii=False)
+            print(f"\nStatistics saved to: {args.stats_file}")
+    
+    finally:
+        manager.shutdown()
+        
+        if not args.keep_temp:
+            cleanup_temp_directory(args.temp_dir)
+
+
+def main():
+    """Enhanced main entry point with all V3 improvements."""
+    # Apply HuggingFace Hub network resilience patch (#204)
+    from whisperjav.utils.model_loader import patch_hf_hub_downloads
+    patch_hf_hub_downloads()
+
+    args = parse_arguments()
+    
+    # Run environment checks if requested
+    if args.check or args.check_verbose:
+        run_preflight_checks(verbose=args.check_verbose)
+        sys.exit(0)
+
+    # Enforce GPU requirement (CUDA/MPS) with optional bypass
+    enforce_gpu_requirement(accept_cpu_mode=args.accept_cpu_mode)
+
+    # Setup logging
+    global logger
+    log_level = "DEBUG" if args.debug else args.log_level
+    logger = setup_logger("whisperjav", log_level, args.log_file)
+
+    if args.debug:
+        logger.info("=" * 70)
+        logger.info("DEBUG MODE ENABLED - Comprehensive diagnostic logging active")
+        logger.info("=" * 70)
+
+    # Enable crash tracing if requested
+    if args.crash_trace:
+        from whisperjav.utils.crash_tracer import get_tracer
+        tracer = get_tracer()
+        tracer.enable()
+        logger.info("=" * 70)
+        logger.info("CRASH TRACING ENABLED - Writing to crash_traces/")
+        logger.info("=" * 70)
+
+    print_banner()
+
+    # --pipeline-config implies --pipeline decoupled
+    if getattr(args, 'pipeline_config', None) and getattr(args, 'pipeline', None) is None:
+        args.pipeline = "decoupled"
+
+    # Validate --pipeline decoupled combinations
+    if getattr(args, 'pipeline', None) == "decoupled":
+        if getattr(args, 'ensemble', False):
+            logger.error("--pipeline decoupled cannot be combined with --ensemble. "
+                         "Use --pipeline decoupled for single-pass decoupled processing.")
+            sys.exit(1)
+        if getattr(args, 'async_processing', False):
+            logger.error("--pipeline decoupled does not support --async-processing yet. "
+                         "Use synchronous mode (the default).")
+            sys.exit(1)
+
+    # Skip input validation if --dump-params is used (diagnostic mode)
+    if not args.input and not args.dump_params:
+        logger.error("No input files specified. Use -h for help.")
+        sys.exit(1)
+    
+    # Configuration management
+    config_path = Path(args.config) if args.config else None
+    
+    # Update UI preferences if verbosity override provided
+    if args.verbosity:
+        quick_update_ui_preference('console_verbosity', args.verbosity, config_path)
+    
+    # V3.0 Configuration resolution (Component-based)
+    # Use --task if provided, otherwise determine from subs-language
+    if hasattr(args, 'task') and args.task:
+        task = args.task
+        logger.debug(f"Task set from --task argument: '{task}'")
+    else:
+        task = 'translate' if args.subs_language == 'direct-to-english' else 'transcribe'
+        logger.debug(f"Task derived from --subs-language='{args.subs_language}' -> task='{task}'")
+
+    # Log task determination for debugging translation issues
+    logger.info(f"ASR task: {task}" + (" (translating to English)" if task == 'translate' else " (transcribing in source language)"))
+    if task == 'translate':
+        logger.info("Translation mode: Output subtitles will be in English")
+
+    # Explicit warning if direct-to-english was requested but task is not translate
+    if args.subs_language == 'direct-to-english' and task != 'translate':
+        logger.warning(f"WARNING: --subs-language=direct-to-english was set but task='{task}' (expected 'translate'). "
+                      "This may indicate a configuration issue.")
+
+    # Map language name to Whisper language code
+    language_code = LANGUAGE_CODE_MAP.get(args.language, 'ja')
+    logger.info(f"Transcription language: {args.language} ({language_code})")
+
+    try:
+        # Check if two-pass ensemble mode
+        if args.ensemble:
+            logger.info("Two-pass ensemble mode enabled")
+            # Config will be handled by EnsembleOrchestrator
+            resolved_config = None  # Not used in ensemble mode
+        # Check if component-based ensemble mode (--asr provided)
+        elif args.asr:
+            # Ensemble mode: use ensemble resolver
+            logger.info(f"Ensemble mode: ASR={args.asr}, VAD={args.vad or 'none'}")
+
+            # Parse features
+            features = []
+            if args.features:
+                features = [f.strip() for f in args.features.split(',') if f.strip()]
+
+            # Parse overrides
+            overrides = None
+            if args.overrides:
+                import json
+                try:
+                    overrides = json.loads(args.overrides)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --overrides: {e}")
+                    sys.exit(1)
+
+            # Resolve using ensemble resolver (returns legacy-compatible structure)
+            resolved_config = resolve_ensemble_config(
+                asr=args.asr,
+                vad=args.vad or 'none',
+                task=task,
+                features=features,
+                overrides=overrides,
+                device=args.device,
+                compute_type=args.compute_type,
+            )
+
+        elif getattr(args, 'pipeline', None) == "decoupled":
+            # Decoupled pipeline: uses dedicated component args, not legacy config
+            resolved_config = None
+            logger.debug("Decoupled pipeline mode: skipping legacy config resolution (uses --generator/--framer/--aligner/--cleaner args)")
+
+        elif args.mode == "transformers":
+            # Transformers mode: uses dedicated --hf-* arguments, not legacy config
+            # No config resolution needed - pipeline receives args directly
+            resolved_config = None
+            logger.debug("Transformers mode: skipping legacy config resolution (uses --hf-* args)")
+
+        elif args.mode == "qwen":
+            # Qwen mode: uses dedicated --qwen-* arguments, not legacy config
+            # No config resolution needed - pipeline receives args directly
+            resolved_config = None
+            logger.debug("Qwen mode: skipping legacy config resolution (uses --qwen-* args)")
+
+        else:
+            # Legacy mode: use pipeline resolver
+            resolved_config = resolve_legacy_pipeline(
+                pipeline_name=args.mode,
+                sensitivity=args.sensitivity,
+                task=task,
+                device=args.device,
+                compute_type=args.compute_type,
+            )
+
+        if args.scene_detection_method:
+            logger.info(f"Using scene detection method: {args.scene_detection_method}")
+
+    except Exception as e:
+        logger.error(f"Failed to resolve configuration: {e}")
+        sys.exit(1)
+
+    logger.debug(f"Resolved configuration for pipeline='{args.mode}', sensitivity='{args.sensitivity}', task='{task}'")
+    
+    # Apply model override if specified via CLI (not for ensemble mode)
+    if args.model and resolved_config is not None:
+        logger.info(f"Overriding model with CLI argument: {args.model}")
+        # Determine device and compute_type for model override
+        # Priority: CLI args > auto-detection
+        override_device = args.device if args.device and args.device != "auto" else get_best_device()
+        override_compute_type = args.compute_type if args.compute_type and args.compute_type != "auto" else "int8"
+        # Create a model configuration for the CLI-specified model
+        override_model_config = {
+            "provider": "openai_whisper",  # Default provider
+            "model_name": args.model,
+            "device": override_device,
+            "compute_type": override_compute_type,
+            "supported_tasks": ["transcribe", "translate"]
+        }
+        resolved_config["model"] = override_model_config
+        logger.debug(f"Model override applied: {args.model} (device={override_device}, compute_type={override_compute_type})")
+
+    # Apply language override to decoder params (not for ensemble mode)
+    if resolved_config is not None and "params" in resolved_config and "decoder" in resolved_config["params"]:
+        resolved_config["params"]["decoder"]["language"] = language_code
+        logger.debug(f"Language override applied to decoder params: {language_code}")
+
+    # Apply --no-vad override for supported modes
+    if getattr(args, 'no_vad', False) and resolved_config is not None:
+        if "params" not in resolved_config:
+            resolved_config["params"] = {}
+
+        if args.mode == "kotoba-faster-whisper":
+            # Kotoba uses faster-whisper's internal vad_filter
+            if "asr" not in resolved_config["params"]:
+                resolved_config["params"]["asr"] = {}
+            resolved_config["params"]["asr"]["vad_filter"] = False
+            logger.info("Internal VAD disabled via --no-vad flag (kotoba mode)")
+        elif args.mode in ["balanced", "fidelity"]:
+            # Balanced/fidelity use Speech Segmenter - set backend to "none" to disable
+            if "params" not in resolved_config:
+                resolved_config["params"] = {}
+            if "speech_segmenter" not in resolved_config["params"]:
+                resolved_config["params"]["speech_segmenter"] = {}
+            resolved_config["params"]["speech_segmenter"]["backend"] = "none"
+            logger.info("Speech segmentation disabled via --no-vad flag (backend set to 'none')")
+
+    # Apply --speech-segmenter override
+    speech_segmenter = getattr(args, 'speech_segmenter', None)
+    if speech_segmenter is not None and resolved_config is not None:
+        if "params" not in resolved_config:
+            resolved_config["params"] = {}
+        if "speech_segmenter" not in resolved_config["params"]:
+            resolved_config["params"]["speech_segmenter"] = {}
+        resolved_config["params"]["speech_segmenter"]["backend"] = speech_segmenter
+        logger.info(f"Speech segmenter set to: {speech_segmenter}")
+        # Note: Speech Segmenter factory handles "none" backend internally
+
+    # Apply CLI quality knobs (--initial-prompt, --vad-threshold, --condition-on-previous-text)
+    if resolved_config is not None:
+        if "params" not in resolved_config:
+            resolved_config["params"] = {}
+
+        initial_prompt = getattr(args, 'initial_prompt', None)
+        if initial_prompt is not None:
+            if "provider" not in resolved_config["params"]:
+                resolved_config["params"]["provider"] = {}
+            resolved_config["params"]["provider"]["initial_prompt"] = initial_prompt
+            logger.info(f"Initial prompt set via CLI: {initial_prompt[:50]}{'...' if len(initial_prompt) > 50 else ''}")
+
+        vad_threshold = getattr(args, 'vad_threshold', None)
+        if vad_threshold is not None:
+            if not 0.0 <= vad_threshold <= 1.0:
+                logger.warning(f"--vad-threshold {vad_threshold} outside [0.0, 1.0] range, clamping")
+                vad_threshold = max(0.0, min(1.0, vad_threshold))
+            # Route to vad params (where ASR modules read threshold)
+            if "vad" not in resolved_config["params"]:
+                resolved_config["params"]["vad"] = {}
+            resolved_config["params"]["vad"]["threshold"] = vad_threshold
+            # Also route to speech_segmenter config (merged in ASR init)
+            if "speech_segmenter" not in resolved_config["params"]:
+                resolved_config["params"]["speech_segmenter"] = {}
+            resolved_config["params"]["speech_segmenter"]["threshold"] = vad_threshold
+            logger.info(f"VAD threshold set via CLI: {vad_threshold}")
+
+        speech_pad_ms = getattr(args, 'speech_pad_ms', None)
+        if speech_pad_ms is not None:
+            speech_pad_ms = max(0, speech_pad_ms)
+            if "vad" not in resolved_config["params"]:
+                resolved_config["params"]["vad"] = {}
+            resolved_config["params"]["vad"]["speech_pad_ms"] = speech_pad_ms
+            if "speech_segmenter" not in resolved_config["params"]:
+                resolved_config["params"]["speech_segmenter"] = {}
+            resolved_config["params"]["speech_segmenter"]["speech_pad_ms"] = speech_pad_ms
+            logger.info(f"Speech pad set via CLI: {speech_pad_ms}ms")
+
+        condition_on_prev = getattr(args, 'condition_on_previous_text', None)
+        if condition_on_prev is not None:
+            condition_bool = condition_on_prev.lower() == "true"
+            if "decoder" not in resolved_config["params"]:
+                resolved_config["params"]["decoder"] = {}
+            resolved_config["params"]["decoder"]["condition_on_previous_text"] = condition_bool
+            logger.info(f"Condition on previous text set via CLI: {condition_bool}")
+
+    # Handle --dump-params: dump resolved config to JSON and exit
+    if args.dump_params:
+        import json
+        dump_data = {
+            "mode": args.mode,
+            "pipeline": getattr(args, 'pipeline', None),
+            "sensitivity": args.sensitivity,
+            "subs_language": args.subs_language,
+            "language_code": language_code,
+            "resolved_config": resolved_config,
+            "cli_args": {
+                "model": args.model,
+                "ensemble": args.ensemble,
+                "asr": getattr(args, 'asr', None),
+                "vad": getattr(args, 'vad', None),
+                "speech_segmenter": getattr(args, 'speech_segmenter', None),
+                "transformers_two_pass": getattr(args, 'transformers_two_pass', False),
+            }
+        }
+        # Add decoupled pipeline component info when applicable
+        if getattr(args, 'pipeline', None) == "decoupled":
+            dump_data["decoupled_components"] = {
+                "pipeline_config": getattr(args, 'pipeline_config', None),
+                "generator": getattr(args, 'generator', None),
+                "framer": getattr(args, 'framer', None),
+                "cleaner": getattr(args, 'cleaner', None),
+                "aligner": getattr(args, 'aligner', None),
+                "timestamp_mode": getattr(args, 'timestamp_mode', None),
+                "context": getattr(args, 'context', None),
+                "context_file": getattr(args, 'context_file', None),
+            }
+        try:
+            with open(args.dump_params, 'w', encoding='utf-8') as f:
+                json.dump(dump_data, f, indent=2, ensure_ascii=False, default=str)
+            print(f"Parameters dumped to: {args.dump_params}")
+            sys.exit(0)
+        except Exception as e:
+            logger.error(f"Failed to dump parameters: {e}")
+            sys.exit(1)
+
+    # Setup temp directory
+    if args.temp_dir:
+        temp_path = Path(args.temp_dir)
+    else:
+        temp_path = Path(tempfile.gettempdir()) / "whisperjav"
+    temp_path.mkdir(parents=True, exist_ok=True)
+    args.temp_dir = str(temp_path)
+    logger.debug(f"Using temporary directory: {args.temp_dir}")
+    
+    # Discover media files
+    discovery = MediaDiscovery()
+    media_files = discovery.discover(args.input)
+    
+    if not media_files:
+        logger.error(f"No valid media files found in the specified paths: {', '.join(args.input)}")
+        sys.exit(1)
+    
+    logger.info(f"Found {len(media_files)} media file(s) to process:")
+    for f in media_files:
+        logger.info(f"  - {f['path']}")
+
+    # Create parameter tracer for ensemble mode (must be created before try block)
+    tracer = create_tracer(args.trace_params) if args.ensemble else None
+    if tracer and args.trace_params:
+        logger.info(f"Parameter tracing enabled: {args.trace_params}")
+
+    try:
+        # Check if two-pass ensemble mode
+        if args.ensemble:
+            # Use EnsembleOrchestrator for two-pass processing
+            from whisperjav.ensemble.orchestrator import EnsembleOrchestrator
+            import json
+
+            # Parse pass 1 full params (custom mode) or overrides (deprecated)
+            pass1_params = None
+            if args.pass1_params:
+                try:
+                    pass1_params = json.loads(args.pass1_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass1-params: {e}")
+                    sys.exit(1)
+            elif args.pass1_overrides:
+                # Deprecated: use overrides
+                try:
+                    pass1_params = json.loads(args.pass1_overrides)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass1-overrides: {e}")
+                    sys.exit(1)
+
+            # Parse pass 2 full params or overrides
+            pass2_params = None
+            if args.pass2_params:
+                try:
+                    pass2_params = json.loads(args.pass2_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass2-params: {e}")
+                    sys.exit(1)
+            elif args.pass2_overrides:
+                try:
+                    pass2_params = json.loads(args.pass2_overrides)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass2-overrides: {e}")
+                    sys.exit(1)
+
+            # Parse HuggingFace Transformers params (for pipeline=transformers)
+            pass1_hf_params = None
+            if args.pass1_hf_params:
+                try:
+                    pass1_hf_params = json.loads(args.pass1_hf_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass1-hf-params: {e}")
+                    sys.exit(1)
+
+            pass2_hf_params = None
+            if args.pass2_hf_params:
+                try:
+                    pass2_hf_params = json.loads(args.pass2_hf_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass2-hf-params: {e}")
+                    sys.exit(1)
+
+            # Parse Qwen3-ASR params (for pipeline=qwen)
+            pass1_qwen_params = None
+            if getattr(args, 'pass1_qwen_params', None):
+                try:
+                    pass1_qwen_params = json.loads(args.pass1_qwen_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass1-qwen-params: {e}")
+                    sys.exit(1)
+
+            pass2_qwen_params = None
+            if getattr(args, 'pass2_qwen_params', None):
+                try:
+                    pass2_qwen_params = json.loads(args.pass2_qwen_params)
+                except json.JSONDecodeError as e:
+                    logger.error(f"Invalid JSON in --pass2-qwen-params: {e}")
+                    sys.exit(1)
+
+            # Build pass configurations
+            # Full Configuration Snapshot approach:
+            # - If params provided: use as full config (customized)
+            # - If not: backend resolves from pipeline+sensitivity
+            # - For transformers: use hf_params if provided
+            pass1_config = {
+                'pipeline': args.pass1_pipeline,
+                'sensitivity': args.pass1_sensitivity,
+                'scene_detector': args.pass1_scene_detector,
+                'speech_segmenter': args.pass1_speech_segmenter,
+                'speech_enhancer': args.pass1_speech_enhancer,
+                'enhance_for_vad': getattr(args, 'pass1_enhance_for_vad', False) or getattr(args, 'enhance_for_vad', False),
+                'model': args.pass1_model,
+                'vad_threshold': args.pass1_vad_threshold,
+                'speech_pad_ms': args.pass1_speech_pad_ms,
+                'params': pass1_params,  # None = use defaults, object = custom
+                'hf_params': pass1_hf_params,  # For transformers pipeline
+                'qwen_params': pass1_qwen_params,  # For qwen pipeline
+                'language': language_code,  # Source language code (e.g., 'en', 'ja')
+                'device': args.device,  # Hardware override (None = auto-detect)
+                'compute_type': args.compute_type,  # Compute type override (None = auto)
+            }
+
+            pass2_config = None
+            if args.pass2_pipeline:
+                pass2_config = {
+                    'pipeline': args.pass2_pipeline,
+                    'sensitivity': args.pass2_sensitivity,
+                    'scene_detector': args.pass2_scene_detector,
+                    'speech_segmenter': args.pass2_speech_segmenter,
+                    'speech_enhancer': args.pass2_speech_enhancer,
+                    'enhance_for_vad': getattr(args, 'pass2_enhance_for_vad', False) or getattr(args, 'enhance_for_vad', False),
+                    'model': args.pass2_model,
+                    'vad_threshold': args.pass2_vad_threshold,
+                    'speech_pad_ms': args.pass2_speech_pad_ms,
+                    'params': pass2_params,
+                    'hf_params': pass2_hf_params,  # For transformers pipeline
+                    'qwen_params': pass2_qwen_params,  # For qwen pipeline
+                    'language': language_code,  # Source language code (e.g., 'en', 'ja')
+                    'device': args.device,  # Hardware override (None = auto-detect)
+                    'compute_type': args.compute_type,  # Compute type override (None = auto)
+                }
+
+            # Create orchestrator
+            # "source" sentinel is passed through — orchestrator resolves per-file
+            ensemble_output_dir = args.output_dir
+            orchestrator = EnsembleOrchestrator(
+                output_dir=ensemble_output_dir,
+                temp_dir=args.temp_dir,
+                keep_temp_files=args.keep_temp,
+                save_metadata_json=getattr(args, 'debug', False),  # --debug enables metadata JSON preservation
+                subs_language=args.subs_language,
+                parameter_tracer=tracer,
+                log_level=log_level,
+                serial_file_processing=getattr(args, 'ensemble_serial', False),
+            )
+
+            # Process all files with batch processing for optimal VRAM usage
+            # This loads each model only once for all files instead of per-file
+            results = orchestrator.process_batch(
+                media_files=media_files,
+                pass1_config=pass1_config,
+                pass2_config=pass2_config,
+                merge_strategy=args.merge_strategy
+            )
+
+            # Report individual results
+            failed_files = []
+            successful_count = 0
+            total_processing_time = 0.0
+
+            for result in results:
+                basename = result.get('input', {}).get('basename', 'unknown')
+                if result.get('error') or result.get('status') == 'failed':
+                    logger.error(f"Failed: {basename} - {result.get('error', 'Unknown error')}")
+                    failed_files.append(basename)
+                else:
+                    output_path = result.get('summary', {}).get('final_output', 'unknown')
+                    logger.info(f"Completed: {output_path}")
+                    successful_count += 1
+                    total_processing_time += result.get('summary', {}).get('total_processing_time_seconds', 0.0)
+
+            # Print ensemble processing summary (matching standard pipeline format)
+            print("\n" + "="*50)
+            print("ENSEMBLE PROCESSING SUMMARY")
+            print("="*50)
+            print(f"Total files: {len(media_files)}")
+            print(f"Successful: {successful_count}")
+            print(f"Failed: {len(failed_files)}")
+            if total_processing_time > 0:
+                print(f"Total processing time: {total_processing_time:.2f}s")
+                if successful_count > 0:
+                    print(f"Average per file: {total_processing_time / successful_count:.2f}s")
+            if failed_files:
+                print("\nFailed files:")
+                for f in failed_files:
+                    print(f"  - {f}")
+            print("="*50)
+
+            # ============================================================
+            # TRANSLATION: Translate successful ensemble outputs if requested
+            # ============================================================
+            if args.translate and successful_count > 0:
+                print("\n" + "="*50)
+                print("STARTING TRANSLATION")
+                print("="*50)
+
+                translation_success = 0
+                translation_failed = 0
+                extra_context = build_translation_context(args)
+
+                for result in results:
+                    if result.get('error') or result.get('status') == 'failed':
+                        continue  # Skip failed transcriptions
+
+                    output_path = result.get('summary', {}).get('final_output')
+                    if not output_path:
+                        continue
+
+                    basename = result.get('input', {}).get('basename', 'unknown')
+
+                    try:
+                        logger.info(f"Translating: {basename}")
+                        print(f"Translating: {basename}")
+
+                        translated_path = translate_with_config(
+                            input_path=output_path,
+                            provider=args.translate_provider,
+                            target_lang=args.translate_target,
+                            tone=args.translate_tone,
+                            api_key=getattr(args, 'translate_api_key', None),
+                            model=getattr(args, 'translate_model', None),
+                            stream=getattr(args, 'stream', False),
+                            debug=getattr(args, 'debug', False),
+                            extra_context=extra_context,
+                            n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
+                            endpoint=getattr(args, 'translate_endpoint', None)
+                        )
+
+                        if translated_path:
+                            logger.info(f"Translation saved: {translated_path}")
+                            print(f"  -> {translated_path}")
+                            result.setdefault('summary', {})['translated_output'] = str(translated_path)
+                            translation_success += 1
+                        else:
+                            logger.warning(f"Translation returned no output for {basename}")
+                            translation_failed += 1
+
+                    except (TranslationError, ConfigurationError) as e:
+                        logger.error(f"Translation failed for {basename}: {e}")
+                        translation_failed += 1
+                    except Exception as e:
+                        logger.error(f"Unexpected translation error for {basename}: {e}")
+                        translation_failed += 1
+
+                # Print translation summary
+                print("\n" + "-"*50)
+                print("TRANSLATION SUMMARY")
+                print("-"*50)
+                print(f"Translated: {translation_success}")
+                print(f"Failed: {translation_failed}")
+                print("="*50)
+
+            # ============================================================
+            # VTT CONVERSION: Convert SRT outputs if requested
+            # ============================================================
+            output_format = getattr(args, 'output_format', 'srt')
+            if output_format != 'srt' and successful_count > 0:
+                for result in results:
+                    if result.get('error') or result.get('status') == 'failed':
+                        continue
+                    srt_path = result.get('summary', {}).get('final_output')
+                    if srt_path:
+                        apply_vtt_conversion(srt_path, output_format)
+                    # Also convert translated SRT if present
+                    translated_srt = result.get('summary', {}).get('translated_output', '')
+                    if translated_srt:
+                        apply_vtt_conversion(translated_srt, output_format)
+
+            # Close parameter tracer for ensemble mode
+            if tracer:
+                tracer.close()
+
+        # Choose sync or async processing for normal mode
+        elif args.async_processing:
+            process_files_async(media_files, args, resolved_config)
+        else:
+            process_files_sync(media_files, args, resolved_config)
+
+        # =============================================================================
+        # NUCLEAR EXIT FOR CTRANSLATE2 MODES
+        # =============================================================================
+        # ctranslate2 (used by faster-whisper) has a known bug where its C++ destructor
+        # crashes with 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN) during Python shutdown
+        # on Windows. This is an upstream issue with no official fix.
+        #
+        # Solution: Use os._exit(0) to skip Python's shutdown sequence entirely.
+        # The OS kernel reclaims all memory when the process dies.
+        #
+        # This only affects modes that use ctranslate2: balanced, fast, faster
+        # Ensemble mode already handles this via pass_worker.py's nuclear exit.
+        #
+        # References:
+        # - https://github.com/SYSTRAN/faster-whisper/issues/1293
+        # - https://github.com/SYSTRAN/faster-whisper/issues/71
+        # - https://github.com/OpenNMT/CTranslate2/issues/1782
+        # =============================================================================
+        ctranslate2_modes = {'balanced', 'fast', 'faster'}
+        if args.mode in ctranslate2_modes and not args.ensemble:
+            logger.debug(f"Using nuclear exit for {args.mode} mode (ctranslate2 crash prevention)")
+            import os as _os
+            _os._exit(0)
+
+    except KeyboardInterrupt:
+        logger.warning("\nProcessing interrupted by user")
+        if not args.keep_temp:
+            logger.debug("Cleaning up temporary files...")
+            cleanup_temp_directory(args.temp_dir)
+        sys.exit(1)
+    except Exception as e:
+        logger.error(f"An unexpected error occurred: {e}", exc_info=True)
+        if not args.keep_temp:
+            logger.debug("Cleaning up temporary files...")
+            cleanup_temp_directory(args.temp_dir)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

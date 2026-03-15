@@ -1,0 +1,170 @@
+# =============================================================================
+# TEN VAD Speech Segmentation Tool Configuration
+# =============================================================================
+# TEN Framework VAD - lightweight, fast voice activity detection.
+# Suitable for real-time and streaming applications.
+# Requires: pip install -U git+https://github.com/TEN-framework/ten-vad.git
+# =============================================================================
+
+schemaVersion: v1
+kind: Tool
+
+metadata:
+  name: ten-speech-segmentation
+  displayName: "TEN VAD"
+  description: |
+    Speech segmentation using TEN Framework VAD.
+    Lightweight neural VAD model for fast speech detection.
+    Processes audio frame-by-frame at 16kHz with configurable hop size.
+    Best for real-time and streaming applications.
+  version: "1.0.0"
+  tags:
+    - speech-segmentation
+    - ten
+    - vad
+    - lightweight
+    - realtime
+  dependencies:
+    - "ten-vad @ git+https://github.com/TEN-framework/ten-vad.git"
+
+tool_type: speech_segmentation
+
+# =============================================================================
+# Input/Output Contract
+# =============================================================================
+contract:
+  input:
+    audio: "np.ndarray | Path | str"
+    sample_rate: int
+  output:
+    segments: "List[SpeechSegment]"
+    groups: "List[List[SpeechSegment]]"
+
+# =============================================================================
+# Tool Parameters (Balanced preset as default)
+# =============================================================================
+spec:
+  # --- Core VAD Parameters ---
+  threshold: 0.20
+  hop_size: 256
+
+  # --- Duration Filters ---
+  min_speech_duration_ms: 100
+  min_silence_duration_ms: 100  # Not implemented - reserved for future use
+
+  # --- Segment Padding ---
+  # end_pad extends segment end to capture trailing speech.
+  # start_pad is set to 0 because TEN's 16ms frame already captures the speech
+  # onset, and pre-speech padding causes ~Nms timestamp drift in Whisper/ASR
+  # (Whisper can't reliably detect short pre-speech silence). See #163.
+  start_pad_ms: 0
+  end_pad_ms: 200    # Shift segment end later by 200ms
+
+  # --- Segment Grouping ---
+  chunk_threshold_s: 1.0
+  max_group_duration_s: 29.0  # Upper bound to stay within Whisper's 30s context window
+
+# =============================================================================
+# Sensitivity Presets
+# =============================================================================
+presets:
+  # Conservative: Higher threshold, fewer false positives
+  # Best for: Clean audio, studio recordings
+  # Higher end_pad compensates for late detection at threshold 0.5.
+  conservative:
+    threshold: 0.5
+    min_speech_duration_ms: 150
+    min_silence_duration_ms: 150
+    start_pad_ms: 0
+    end_pad_ms: 300
+
+  # Balanced: Default settings for general use
+  balanced: {}  # Uses spec defaults
+
+  # Aggressive: Lower threshold, maximum capture
+  # Best for: Noisy audio, soft speech
+  # Lower end_pad — threshold 0.10 already detects speech early.
+  aggressive:
+    threshold: 0.10
+    min_speech_duration_ms: 50
+    min_silence_duration_ms: 50
+    start_pad_ms: 0
+    end_pad_ms: 100
+
+# =============================================================================
+# GUI Hints
+# =============================================================================
+gui:
+  threshold:
+    widget: slider
+    label: "Speech Threshold"
+    description: "Probability threshold to detect speech (lower = more sensitive)"
+    min: 0.1
+    max: 0.9
+    step: 0.05
+    group: detection
+
+  hop_size:
+    widget: dropdown
+    label: "Hop Size"
+    description: "Frame size in samples (160=10ms, 256=16ms at 16kHz)"
+    options:
+      - "160"
+      - "256"
+      - "512"
+    group: processing
+
+  min_speech_duration_ms:
+    widget: spinner
+    label: "Min Speech Duration (ms)"
+    description: "Minimum speech segment duration to keep"
+    min: 10
+    max: 500
+    step: 10
+    group: filters
+
+  # min_silence_duration_ms: removed from GUI — backend stores but does not implement it (ten.py)
+
+  chunk_threshold_s:
+    widget: slider
+    label: "Group Gap Threshold (s)"
+    description: "Maximum gap to group consecutive segments"
+    min: 0.5
+    max: 5.0
+    step: 0.1
+    group: grouping
+
+  start_pad_ms:
+    widget: spinner
+    label: "Start Padding (ms)"
+    description: "Milliseconds to extend segment start (captures speech onset)"
+    min: 0
+    max: 500
+    step: 10
+    group: padding
+
+  end_pad_ms:
+    widget: spinner
+    label: "End Padding (ms)"
+    description: "Milliseconds to extend segment end (captures speech offset)"
+    min: 0
+    max: 500
+    step: 10
+    group: padding
+
+  max_group_duration_s:
+    widget: slider
+    label: "Max Group Duration"
+    description: "Maximum duration for grouped segments (Whisper 30s context limit)"
+    min: 10
+    max: 60
+    step: 1
+    unit: "s"
+    group: grouping
+
+# =============================================================================
+# Provider Configuration
+# =============================================================================
+provider:
+  module: whisperjav.modules.speech_segmentation.backends.ten
+  class: TenSpeechSegmenter
